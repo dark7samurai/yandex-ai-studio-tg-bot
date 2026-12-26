@@ -60,7 +60,14 @@ ASPECT_LABELS = {"1:1": "квадрат", "4:3": "альбомный", "3:4": "�
 QUALITY_BASE = {"std": 1024, "hd": 1536, "2k": 2048}
 QUALITY_LABELS = {"std": "Стандарт (~1024)", "hd": "HD (~1536)", "2k": "2K (~2048, эксперимент)"}
 
-# Кандидаты моделей для /models (probe с пустым промтом — без генерации и расходов)
+# Бесплатный список моделей каталога (GET /v1/models) — по умолчанию в /models
+MODELS_URL = "https://ai.api.cloud.yandex.net/v1/models"
+
+# Остаток гранта каталога, ₽ (грубая оценка; точный баланс — в Биллинге).
+# Обновляй в env GRANT_LEFT или прямо здесь.
+GRANT_LEFT = float(os.getenv("GRANT_LEFT", "3478"))
+
+# Кандидаты моделей для /models (fallback, если список недоступен)
 MODEL_CANDIDATES = [
     "aliceai-image-art-3.0",
     "aliceai-image-art-2.0",
@@ -239,7 +246,9 @@ def kb_animate() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="🌐 Яндекс Браузер с Алисой", url=URL_BROWSER),
                 InlineKeyboardButton(text="📱 Яндекс с Алисой", url=URL_YA),
             ],
-            [InlineKeyboardButton(text="🚀 Яндекс Старт [приложение]", url=URL_YA)],
+            [
+                InlineKeyboardButton(text="🚀 Яндекс Старт [приложение]", url=URL_YA),
+            ],
             [InlineKeyboardButton(text="← Назад", callback_data="menu")],
         ]
     )
@@ -259,7 +268,8 @@ HELP_TEXT = (
     "• ⚡ Серия — N прогонов одним промтом (1/2/3/4/5/6/12/18/24):\n"
     "  кнопка под свежей картинкой или в карточке промта; каждая картинка\n"
     "  уходит в чат и на Диск, оплата за каждый прогон (~2,23 ₽).\n"
-    "• /models — проверить, какие модели доступны ключу.\n"
+    "• /models — чек моделей каталога (бесплатно) + сколько\n"
+    "  генераций ещё доступно (оценка по гранту).\n"
     "• ⚙️ Техническое — биллинг (для владельца) и репозиторий бота.\n"
     "• 📖 Инструкция — как писать промты, чтобы получать то, что хочешь.\n"
     "• 🎬 Оживить картинку — через API недоступно: видеогенерация есть\n"
@@ -318,12 +328,30 @@ def stats_text() -> str:
         f"За 7 дней: {week_n}",
         f"Неудачных попыток: {st['failures']}",
         f"Любимое качество: {QUALITY_LABELS.get(fav, fav)}",
+        "",
+        f"Потрачено ботом: ≈{st['total'] * PRICE_PER_RUN:.2f} ₽",
+        f"Остаток гранта (оценка): ≈{max(0.0, GRANT_LEFT - st['total'] * PRICE_PER_RUN):.2f} ₽"
+        f" ≈ {int(max(0.0, GRANT_LEFT - st['total'] * PRICE_PER_RUN) // PRICE_PER_RUN)} прогонов",
     ]
     if st["recent"]:
         lines += ["", "Последние промты:"]
         for item in st["recent"][-5:][::-1]:
             lines.append(f"• [{item.get('ts', '?')[:16]}] {item.get('prompt', '')[:80]}")
     return "\n".join(lines)
+
+
+def budget_text() -> str:
+    """Оценка: сколько генераций ещё можно сделать на остаток гранта."""
+    st = STORE["stats"]
+    spent = st["total"] * PRICE_PER_RUN
+    left = max(0.0, GRANT_LEFT - spent)
+    return (
+        "💰 Генерации (грубая оценка)\n\n"
+        f"Прогонов в боте: {st['total']} ≈ {spent:.2f} ₽\n"
+        f"Грант каталога: ≈{GRANT_LEFT:.0f} ₽ (замер 26.12)\n"
+        f"Остаток: ≈{left:.2f} ₽ ≈ {int(left // PRICE_PER_RUN)} прогонов\n\n"
+        "Точный баланс — 💳 Биллинг (⚙️ Техническое): статистика учитывает только генерации этого бота."
+    )
 
 
 def bump_stats(success: bool, quality: str, prompt: str) -> None:
@@ -769,34 +797,77 @@ def _classify_probe(status: int, detail: str) -> str:
     return f"⚠️ HTTP {status}: {detail}"
 
 
+def parse_models_payload(data) -> list:
+    """Парсит ответ GET /v1/models: {"data": [{"id": ...}]} или список строк."""
+    items = data.get("data") if isinstance(data, dict) else data
+    ids = []
+    if not isinstance(items, list):
+        return ids
+    for it in items:
+        if isinstance(it, dict) and it.get("id"):
+            ids.append(str(it["id"]))
+        elif isinstance(it, str):
+            ids.append(it)
+    return ids
+
+
+def _split_models(ids: list) -> tuple:
+    art = [i for i in ids if "art" in i]
+    other = [i for i in ids if i not in art]
+    return art, other
+
+
 async def cmd_models(message: Message) -> None:
     status = await message.answer("Проверяю модели…")
-    headers = {
-        "Authorization": f"Api-Key {YANDEX_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    lines = ["🧪 Доступные модели (art://<folder>/<модель>):", ""]
+    headers = {"Authorization": f"Api-Key {YANDEX_API_KEY}"}
+    art_lines, other_lines, error = [], [], None
+
+    # 1) Бесплатный путь: список моделей каталога через GET /v1/models
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
-        for model in MODEL_CANDIDATES:
-            body = {
-                "model": f"art://{FOLDER_ID}/{model}",
-                "prompt": "",
-                "size": "1024x1024",
-            }
-            try:
-                async with session.post(IMAGES_URL, json=body, headers=headers) as resp:
-                    detail = ""
+        try:
+            async with session.get(MODELS_URL, headers=headers) as resp:
+                if resp.status == 200:
                     try:
-                        detail = (await resp.json()).get("message", "")
+                        art_lines, other_lines = _split_models(parse_models_payload(await resp.json()))
                     except Exception:
-                        pass
-                    verdict = _classify_probe(resp.status, detail)
-            except Exception as e:  # noqa: BLE001
-                verdict = f"⚠️ сеть/таймаут: {e}"
-            mark = "→ " if model == YANDEX_MODEL else ""
-            lines.append(f"{mark}{model}\n{verdict}")
-            await asyncio.sleep(0.5)
-    lines += ["", f"Активная в боте: {YANDEX_MODEL}", "Проверка не тратит деньги: промт пустой, генерация не запускается."]
+                        error = "неожиданный формат ответа"
+                else:
+                    error = f"HTTP {resp.status}: {(await resp.text())[:200]}"
+        except Exception as e:  # noqa: BLE001
+            error = f"сеть/таймаут: {e}"
+
+    lines = ["🧪 Доступные модели:", ""]
+    if art_lines or other_lines:
+        if art_lines:
+            lines.append("Генерация изображений (art://):")
+            for i in art_lines:
+                lines.append(f"[OK] {i}{' ← активная в боте' if i == YANDEX_MODEL else ''}")
+        if other_lines:
+            lines += ["", "Прочие модели каталога:"]
+            for i in other_lines:
+                lines.append(f"[-] {i}")
+        lines += ["", "Проверка бесплатная: список моделей без генерации."]
+    else:
+        # 2) Fallback: probe-проверка имён с пустым промтом (денег не тратит)
+        lines += [f"Список моделей недоступен ({error or 'пусто'}).", "", "Fallback — probe-проверка имён (промт пустой, денег не тратит):", ""]
+        headers2 = {"Authorization": f"Api-Key {YANDEX_API_KEY}", "Content-Type": "application/json"}
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+            for model in MODEL_CANDIDATES:
+                body = {"model": f"art://{FOLDER_ID}/{model}", "prompt": "", "size": "1024x1024"}
+                try:
+                    async with session.post(IMAGES_URL, json=body, headers=headers2) as resp:
+                        detail = ""
+                        try:
+                            detail = (await resp.json()).get("message", "")
+                        except Exception:
+                            pass
+                        verdict = _classify_probe(resp.status, detail)
+                except Exception as e:  # noqa: BLE001
+                    verdict = f"⚠️ сеть/таймаут: {e}"
+                mark = "→ " if model == YANDEX_MODEL else ""
+                lines.append(f"{mark}{model}\n{verdict}")
+                await asyncio.sleep(0.5)
+    lines += ["", f"Активная в боте: {YANDEX_MODEL}", "", budget_text()]
     await status.edit_text("\n".join(lines))
 
 
