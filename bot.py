@@ -67,6 +67,7 @@ MODEL_CANDIDATES = [
 ]
 
 # Внешние сервисы Яндекса для кнопок меню
+URL_AISTUDIO = "https://aistudio.yandex.ru/ru"
 URL_SHEDEV_RUM = "https://shedevrum.ai"
 URL_YANDEX_AI = "https://yandex.com.tr/ai"
 
@@ -147,7 +148,7 @@ def kb_root() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality")],
             [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
             [InlineKeyboardButton(text="💰 Баланс", callback_data="balance")],
-            [InlineKeyboardButton(text="🎬 Оживить картинку", url=URL_SHEDEV_RUM)],
+            [InlineKeyboardButton(text="🎬 Оживить", callback_data="animate")],
             [InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM)],
             [
                 InlineKeyboardButton(text="🤖 Yandex AI", url=URL_YANDEX_AI),
@@ -182,6 +183,26 @@ def kb_back() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="menu")]])
 
 
+ANIMATE_TEXT = (
+    "🎬 Оживить арт через API нельзя — видеогенерация есть в сервисах Яндекса:\n\n"
+    "• Алиса AI Студия — конструктор мультимодальных команд\n"
+    "• Шедеврум — основное приложение для видео из картинок\n"
+    "• Yandex AI — универсальный интерфейс (yandex.com.tr/ai)\n\n"
+    "Выбирай кнопками ниже."
+)
+
+
+def kb_animate() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🛠 Алиса AI Студия", url=URL_AISTUDIO)],
+            [InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM)],
+            [InlineKeyboardButton(text="🤖 Yandex AI", url=URL_YANDEX_AI)],
+            [InlineKeyboardButton(text="← Назад", callback_data="menu")],
+        ]
+    )
+
+
 HELP_TEXT = (
     "ℹ️ Как пользоваться\n\n"
     "• Прислал промт — получаешь картинку в текущем аспекте и качестве.\n"
@@ -191,8 +212,8 @@ HELP_TEXT = (
     "• /stat — статистика генераций.\n"
     "• /models — проверить, какие модели доступны ключу.\n"
     "• /balance — баланс биллинг-аккаунта (остаток гранта).\n"
-    "• 🎬 Оживить картинку — через API недоступно: видеогенерация есть только\n"
-    "  в Шедевруме и Алисе AI (кнопки в меню ведут туда).\n\n"
+    "• 🎬 Оживить картинку — через API недоступно: видеогенерация есть\n"
+    "  в Алисе AI Студии, Шедевруме и Yandex AI (кнопка ведёт к ним).\n\n"
     "Официальные размеры Images API: 1024×1024, 1536×1024, 1024×1536.\n"
     "Нестандартные размеры (например, 2K) — эксперимент: если Яндекс их не примет,\n"
     "покажу его ответ дословно."
@@ -469,6 +490,9 @@ async def on_callback(query: CallbackQuery) -> None:
     elif data == "help":
         text = HELP_TEXT
         kb = kb_back()
+    elif data == "animate":
+        text = ANIMATE_TEXT
+        kb = kb_animate()
     elif data.startswith("aspect:"):
         key = data.split(":", 1)[1]
         if key in ASPECTS:
