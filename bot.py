@@ -1,4 +1,4 @@
-'''
+"""
 Личный Telegram-бот -> YandexART (Yandex AI Studio)
 Промт -> картинка -> фото в чат. Только для владельца бота.
 
@@ -9,7 +9,7 @@
 
 Формат промта: просто текст — квадрат 1:1.
 Если начать сообщение с "16:9 ", "9:16 ", "4:3 " или "3:4 " — будет это соотношение.
-'''
+"""
 
 import asyncio
 import base64
@@ -38,11 +38,16 @@ MAX_PROMPT = 1000          # мягкий предел длины промта
 POLL_INTERVAL = 3          # сек между опросами операции
 POLL_TIMEOUT = 180         # сек макс. ожидания генерации
 
+# Основная модель + запасная: если Яндекс закрыл классический yandex-art/latest,
+# автоматически пробуем актуальное имя модели из AI Studio.
+YANDEX_MODEL = os.getenv("YANDEX_MODEL", "yandex-art/latest")
+FALLBACK_MODEL = "aliceai-image-art-3.0"
+
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
 
-def parse_ratio(text: str) -> tuple[str, str]:
-    """Из '16:9 космос' -> ('16', '9') и остаток текста. Иначе ('1', '1')."""
+def parse_ratio(text: str) -> tuple[str, str, str]:
+    """Из '16:9 космос' -> ('16', '9', 'космос'). Иначе ('1', '1', текст)."""
     parts = text.split(maxsplit=1)
     if parts and parts[0] in {"1:1", "4:3", "3:4", "16:9", "9:16"}:
         wr, hr = parts[0].split(":")
@@ -50,39 +55,7 @@ def parse_ratio(text: str) -> tuple[str, str]:
     return "1", "1", text
 
 
-async def generate_image(session: aiohttp.ClientSession, prompt: str, wr: str, hr: str) -> bytes:
-    body = {
-        "modelUri": f"art://{FOLDER_ID}/yandex-art/latest",
-        "messages": [{"weight": "1", "text": prompt}],
-        "generationOptions": {
-            "aspectRatio": {"widthRatio": wr, "heightRatio": hr},
-        },
-    }
-    headers = {
-        "Authorization": f"Api-Key {YANDEX_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    async with session.post(ART_URL, json=body, headers=headers) as resp:
-        if resp.status != 200:
-            detail = ""
-            try:
-                detail = (await resp.json()).get("message", "")
-            except Exception:
-                pass
-            hints = {
-                401: "Yandex отклонил ключ (401) — проверь YANDEX_API_KEY",
-                403: "Нет прав на генерацию (403) — роль ai.imageGeneration.user должна быть у сервисного аккаунта на каталоге",
-                429: "Лимит запросов YandexART (429) — подожди минуту",
-            }
-            msg = hints.get(resp.status, f"Ошибка API {resp.status}")
-            raise RuntimeError(f"{msg} | Яндекс сказал: {detail}")
-        data = await resp.json()
-
-    op_id = data.get("id")
-    if not op_id:
-        raise RuntimeError(f"Яндекс не вернул операцию: {data}")
-
+async def _poll_operation(session: aiohttp.ClientSession, op_id: str, headers: dict) -> bytes:
     waited = 0
     while waited < POLL_TIMEOUT:
         await asyncio.sleep(POLL_INTERVAL)
@@ -100,12 +73,62 @@ async def generate_image(session: aiohttp.ClientSession, prompt: str, wr: str, h
     raise TimeoutError("Генерация не завершилась за 3 минуты — попробуй ещё раз позже")
 
 
+async def generate_image(session: aiohttp.ClientSession, prompt: str, wr: str, hr: str) -> bytes:
+    headers = {
+        "Authorization": f"Api-Key {YANDEX_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    models = [YANDEX_MODEL]
+    if FALLBACK_MODEL not in models:
+        models.append(FALLBACK_MODEL)
+
+    last_error: Exception | None = None
+    for i, model in enumerate(models):
+        body = {
+            "modelUri": f"art://{FOLDER_ID}/{model}",
+            "messages": [{"weight": "1", "text": prompt}],
+            "generationOptions": {
+                "aspectRatio": {"widthRatio": wr, "heightRatio": hr},
+            },
+        }
+
+        async with session.post(ART_URL, json=body, headers=headers) as resp:
+            if resp.status != 200:
+                detail = ""
+                try:
+                    detail = (await resp.json()).get("message", "")
+                except Exception:
+                    pass
+                hints = {
+                    401: "Yandex отклонил ключ (401) — проверь YANDEX_API_KEY",
+                    403: "Нет прав на генерацию (403)",
+                    429: "Лимит запросов YandexART (429) — подожди минуту",
+                }
+                msg = hints.get(resp.status, f"Ошибка API {resp.status}")
+                last_error = RuntimeError(f"{msg} | Яндекс сказал: {detail}")
+                # Модель недоступна для каталога — пробуем следующую
+                if resp.status == 403 and "denied" in detail.lower() and i + 1 < len(models):
+                    log.warning("Модель %s недоступна (%s), пробую %s", model, detail, models[i + 1])
+                    continue
+                raise last_error
+            data = await resp.json()
+
+        op_id = data.get("id")
+        if not op_id:
+            raise RuntimeError(f"Яндекс не вернул операцию: {data}")
+
+        return await _poll_operation(session, op_id, headers)
+
+    raise last_error or RuntimeError("Не удалось сгенерировать изображение")
+
+
 async def cmd_start(message: Message) -> None:
     await message.answer(
-        "Привет! Это личный арт-бот.\r\n"
-        "Просто пришли промт — верну картинку (YandexART).\r\n\r\n"
-        "Соотношение сторон: начни сообщение с 16:9, 9:16, 4:3 или 3:4.\r\n"
-        "Например: «16:9 дракон на закате, акварель»\r\n\r\n"
+        "Привет! Это личный арт-бот.\n"
+        "Просто пришли промт — верну картинку (YandexART).\n\n"
+        "Соотношение сторон: начни сообщение с 16:9, 9:16, 4:3 или 3:4.\n"
+        "Например: «16:9 дракон на закате, акварель»\n\n"
         "Дефолт — 1:1."
     )
 
