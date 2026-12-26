@@ -8,7 +8,7 @@
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
 Команды: /start, /menu, /stat, /help, /models
-Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Биллинг (ссылка), Оживить, ссылки (Шедеврум, Yandex AI), Справка.
+Меню (инлайн-кнопки): Старт|Перезапуск, Аспект, Качество (Стандарт/HD/2K), Статистика, Инструкция по промтам, Оживить арт (ссылки на сервисы), Техническое (биллинг для владельца, репозиторий), Справка.
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
 Настройки и статистика живут в /app/data/art_store.json (переживают рестарты).
 """
@@ -34,6 +34,10 @@ log = logging.getLogger("tg-art-bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 YANDEX_API_KEY = os.environ["YANDEX_API_KEY"]
 FOLDER_ID = os.environ["YANDEX_FOLDER_ID"]
+
+# Telegram-ID владельца (только цифры). Если задан — Биллинг в «Техническом»
+# виден только ему; если пуст — видят все (доступ к боту уже ограничен в BotFather)
+OWNER_ID = os.getenv("OWNER_ID", "").strip()
 
 # OpenAI-совместимый Images API AI Studio
 IMAGES_URL = "https://ai.api.cloud.yandex.net/v1/images/generations"
@@ -62,11 +66,14 @@ MODEL_CANDIDATES = [
     "yandex-art/latest",
 ]
 
-# Внешние сервисы Яндекса для кнопок меню
-URL_AISTUDIO = "https://aistudio.yandex.ru/ru"
+# Внешние сервисы для кнопок меню
 URL_BILLING = "https://billing.yandex.cloud/"
+URL_REPO = "https://github.com/dark7samurai/yandex-ai-studio-tg-bot"
+URL_AISTUDIO = "https://aistudio.yandex.ru/ru"
 URL_SHEDEV_RUM = "https://shedevrum.ai"
 URL_YANDEX_AI = "https://yandex.com.tr/ai"
+URL_BROWSER = "https://browser.yandex.ru"
+URL_YA = "https://ya.ru"
 
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
@@ -138,16 +145,16 @@ def fmt_settings(user_id: int) -> str:
 def kb_root() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="📐 Аспект", callback_data="aspect")],
-            [InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality")],
-            [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
-            [InlineKeyboardButton(text="💳 Биллинг Яндекса", url=URL_BILLING)],
-            [InlineKeyboardButton(text="🎬 Оживить", callback_data="animate")],
-            [InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM)],
+            [InlineKeyboardButton(text="🔄 Старт | Перезапуск", callback_data="restart")],
             [
-                InlineKeyboardButton(text="🤖 Yandex AI", url=URL_YANDEX_AI),
-                InlineKeyboardButton(text="ℹ️ Справка", callback_data="help"),
+                InlineKeyboardButton(text="📐 Аспект", callback_data="aspect"),
+                InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality"),
             ],
+            [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
+            [InlineKeyboardButton(text="📖 Инструкция — как написать промт", callback_data="instruct")],
+            [InlineKeyboardButton(text="🎬 Оживить арт", callback_data="animate")],
+            [InlineKeyboardButton(text="⚙️ Техническое", callback_data="tech")],
+            [InlineKeyboardButton(text="ℹ️ Справка", callback_data="help")],
         ]
     )
 
@@ -177,21 +184,41 @@ def kb_back() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="menu")]])
 
 
+def kb_tech(uid: int) -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text="🐙 Репозиторий на GitHub", url=URL_REPO)]]
+    if not OWNER_ID or str(uid) == OWNER_ID:
+        rows.insert(0, [InlineKeyboardButton(text="💳 Биллинг Яндекса (владелец)", url=URL_BILLING)])
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 ANIMATE_TEXT = (
-    "🎬 Оживить арт через API нельзя — видеогенерация есть в сервисах Яндекса:\n\n"
-    "• Алиса AI Студия — конструктор мультимодальных команд\n"
-    "• Шедеврум — основное приложение для видео из картинок\n"
-    "• Yandex AI — универсальный интерфейс (yandex.com.tr/ai)\n\n"
-    "Выбирай кнопками ниже."
+    "🎬 Оживить арт — через API видеогенерации нет, но она есть у Яндекса:\n\n"
+    "❗ Обрати внимание:\n"
+    "• Шедеврум — оживление видео только с подпиской «Шедеврум Pro»\n"
+    "• Алиса AI — бесплатно, но в SD-качестве; для HD нужна подписка «Алиса Плюс»\n"
+    "• Yandex AI (Yazeki) — нужно установить приложение; подписки не нужны, только аккаунт Яндекс\n\n"
+    "Выбирай кнопку ниже."
 )
 
 
 def kb_animate() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🛠 Алиса AI Студия", url=URL_AISTUDIO)],
-            [InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM)],
-            [InlineKeyboardButton(text="🤖 Yandex AI", url=URL_YANDEX_AI)],
+            [InlineKeyboardButton(text="🤖 Yandex AI (Yazeki)", url=URL_YANDEX_AI)],
+            [
+                InlineKeyboardButton(text="🎨 Шедеврум [веб-версия]", url=URL_SHEDEV_RUM),
+                InlineKeyboardButton(text="📱 Шедеврум [приложение]", url=URL_SHEDEV_RUM),
+            ],
+            [
+                InlineKeyboardButton(text="🛠 Алиса AI [веб-версия]", url=URL_AISTUDIO),
+                InlineKeyboardButton(text="📱 Алиса AI [приложение]", url=URL_AISTUDIO),
+            ],
+            [
+                InlineKeyboardButton(text="🌐 Яндекс Браузер с Алисой", url=URL_BROWSER),
+                InlineKeyboardButton(text="📱 Яндекс с Алисой", url=URL_YA),
+            ],
+            [InlineKeyboardButton(text="🚀 Яндекс Старт [приложение]", url=URL_YA)],
             [InlineKeyboardButton(text="← Назад", callback_data="menu")],
         ]
     )
@@ -205,12 +232,46 @@ HELP_TEXT = (
     "• /menu — настройки, статистика и справка.\n"
     "• /stat — статистика генераций.\n"
     "• /models — проверить, какие модели доступны ключу.\n"
-    "• 💳 Биллинг — панель расходов и баланс в Яндекс Облаке (кнопка в меню).\n"
+    "• ⚙️ Техническое — биллинг (для владельца) и репозиторий бота.\n"
+    "• 📖 Инструкция — как писать промты, чтобы получать то, что хочешь.\n"
     "• 🎬 Оживить картинку — через API недоступно: видеогенерация есть\n"
     "  в Алисе AI Студии, Шедевруме и Yandex AI (кнопка ведёт к ним).\n\n"
     "Официальные размеры Images API: 1024×1024, 1536×1024, 1024×1536.\n"
     "Нестандартные размеры (например, 2K) — эксперимент: если Яндекс их не примет,\n"
     "покажу его ответ дословно."
+)
+
+
+START_TEXT = (
+    "Привет! Это личный арт-бот (Alice AI ART).\n"
+    "Просто пришли промт — верну картинку.\n\n"
+    "Меню — под сообщением, справка — /help."
+)
+
+
+INSTRUCT_TEXT = (
+    "📖 Как написать промт\n\n"
+    "Бот понимает обычные человеческие фразы — пиши как есть.\n"
+    "Хороший промт = конкретика вместо абстракций.\n\n"
+    "Структура: кто/что → что делает → где и окружение → стиль → свет и настроение.\n\n"
+    "Примеры:\n"
+    "• «космонавт пьёт чай у костра на Марсе, тёплый свет, кинематографично»\n"
+    "• «рыжий кот в свитере на подоконнике, зимний вечер за окном, живопись маслом»\n\n"
+    "Приёмы:\n"
+    "• Стиль: «акварель», «неон», «стимпанк», «мультяшный 3D», «фотореализм».\n"
+    "• Ракурс: «крупный план», «вид сверху», «портрет крупно».\n"
+    "• Чем конкретнее сцена — тем точнее результат; абстракции вроде «красиво» не работают.\n\n"
+    "Технично:\n"
+    "• Промт до 480 символов — длиннее обрежу.\n"
+    "• Префикс задаёт аспект одного промта: «16:9 …», «9:16 …» и т.д.\n"
+    "• Настройки и статистика — /menu."
+)
+
+
+TECH_TEXT = (
+    "⚙️ Техническое\n\n"
+    "• 💳 Биллинг Яндекса — баланс и расходы облака (для владельца бота).\n"
+    "• 🐙 Репозиторий — исходный код этого бота на GitHub."
 )
 
 
@@ -388,11 +449,7 @@ async def cmd_models(message: Message) -> None:
 # ---------------- Меню и колбэки ----------------
 
 async def cmd_start(message: Message) -> None:
-    await message.answer(
-        "Привет! Это личный арт-бот (Alice AI ART).\n"
-        "Просто пришли промт — верну картинку.\n\n"
-        "/menu — настройки, статистика, справка."
-    )
+    await message.answer(START_TEXT, reply_markup=kb_root())
 
 
 async def cmd_menu(message: Message) -> None:
@@ -415,6 +472,20 @@ async def on_callback(query: CallbackQuery) -> None:
     if data == "menu":
         text = f"🎛 Главное меню\n\nТекущие настройки: {fmt_settings(uid)}"
         kb = kb_root()
+    elif data == "restart":
+        try:
+            await query.message.edit_text("🔄 Перезапустил — свежее меню пришлю отдельным сообщением.")
+        except Exception:
+            pass
+        await bot.send_message(query.message.chat.id, START_TEXT, reply_markup=kb_root())
+        await query.answer()
+        return
+    elif data == "instruct":
+        text = INSTRUCT_TEXT
+        kb = kb_back()
+    elif data == "tech":
+        text = TECH_TEXT
+        kb = kb_tech(uid)
     elif data == "aspect":
         text = f"📐 Выбери аспект.\nСейчас: {get_settings(uid)['aspect']}"
         kb = kb_aspects()
