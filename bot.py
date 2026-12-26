@@ -8,7 +8,7 @@
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
 Команды: /start, /menu, /stat, /help, /models
-Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Оживить, ссылки (Шедеврум, AI Студия, Алиса AI), Справка.
+Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Оживить, ссылки (Шедеврум, Yandex AI), Справка.
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
 Настройки и статистика живут в /app/data/art_store.json (переживают рестарты).
 """
@@ -64,8 +64,7 @@ MODEL_CANDIDATES = [
 
 # Внешние сервисы Яндекса для кнопок меню
 URL_SHEDEV_RUM = "https://shedevrum.ai"
-URL_AISTUDIO = "https://aistudio.yandex.ru/ru"
-URL_ALICE_AI = "https://alice.yandex.ru/"
+URL_YANDEX_AI = "https://yandex.com.tr/ai"
 
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
@@ -141,12 +140,9 @@ def kb_root() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality")],
             [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
             [InlineKeyboardButton(text="🎬 Оживить картинку", url=URL_SHEDEV_RUM)],
+            [InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM)],
             [
-                InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM),
-                InlineKeyboardButton(text="🛠 AI Студия", url=URL_AISTUDIO),
-            ],
-            [
-                InlineKeyboardButton(text="🤖 Алиса AI", url=URL_ALICE_AI),
+                InlineKeyboardButton(text="🤖 Yandex AI", url=URL_YANDEX_AI),
                 InlineKeyboardButton(text="ℹ️ Справка", callback_data="help"),
             ],
         ]
