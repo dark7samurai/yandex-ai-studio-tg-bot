@@ -7,7 +7,7 @@
   YANDEX_API_KEY   — API-ключ сервисного аккаунта Yandex Cloud
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
-Команды: /start, /menu, /stat, /help
+Команды: /start, /menu, /stat, /help, /models
 Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Справка.
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
 Настройки и статистика живут в /app/data/art_store.json (переживают рестарты).
@@ -52,6 +52,15 @@ ASPECTS = {"1:1": (1, 1), "4:3": (4, 3), "3:4": (3, 4), "16:9": (16, 9), "9:16":
 ASPECT_LABELS = {"1:1": "квадрат", "4:3": "альбомный", "3:4": "портретный", "16:9": "широкий", "9:16": "высокий"}
 QUALITY_BASE = {"std": 1024, "hd": 1536, "2k": 2048}
 QUALITY_LABELS = {"std": "Стандарт (~1024)", "hd": "HD (~1536)", "2k": "2K (~2048, эксперимент)"}
+
+# Кандидаты моделей для /models (probe с пустым промтом — без генерации и расходов)
+MODEL_CANDIDATES = [
+    "aliceai-image-art-3.0",
+    "aliceai-image-art-2.0",
+    "yandex-image-art-3.0",
+    "yandex-art-2.0",
+    "yandex-art/latest",
+]
 
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
@@ -162,7 +171,8 @@ HELP_TEXT = (
     "• Префикс в промте задаёт аспект для одного промта:\n"
     "  «16:9 дракон на закате» — широкий кадр.\n"
     "• /menu — настройки, статистика и справка.\n"
-    "• /stat — статистика генераций.\n\n"
+    "• /stat — статистика генераций.\n"
+    "• /models — проверить, какие модели доступны ключу.\n\n"
     "Официальные размеры Images API: 1024×1024, 1536×1024, 1024×1536.\n"
     "Нестандартные размеры (например, 2K) — эксперимент: если Яндекс их не примет,\n"
     "покажу его ответ дословно."
@@ -289,6 +299,57 @@ async def on_prompt(message: Message) -> None:
         await message.answer("Промт длиннее 480 символов — обрезал до лимита API.")
 
 
+# ---------------- Проверка моделей ----------------
+
+def _classify_probe(status: int, detail: str) -> str:
+    """Классификация ответа на probe-запрос с пустым промтом."""
+    d = (detail or "").lower()
+    if status == 200:
+        return "✅ доступна (отвечает 200)"
+    if status == 401:
+        return f"🔑 ключ отклонён: {detail}"
+    if status == 403 or "denied" in d or "not allowed" in d:
+        return f"❌ нет доступа: {detail}"
+    if status == 404:
+        return f"❌ не найдена: {detail}"
+    if status in (400, 422) and any(k in d for k in ("prompt", "empty", "invalid", "required", "текст")):
+        return "✅ доступна (только промт пустой — это ок)"
+    if status in (400, 422):
+        return f"⚠️ 400: {detail}"
+    return f"⚠️ HTTP {status}: {detail}"
+
+
+async def cmd_models(message: Message) -> None:
+    status = await message.answer("Проверяю модели…")
+    headers = {
+        "Authorization": f"Api-Key {YANDEX_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    lines = ["🧪 Доступные модели (art://<folder>/<модель>):", ""]
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as session:
+        for model in MODEL_CANDIDATES:
+            body = {
+                "model": f"art://{FOLDER_ID}/{model}",
+                "prompt": "",
+                "size": "1024x1024",
+            }
+            try:
+                async with session.post(IMAGES_URL, json=body, headers=headers) as resp:
+                    detail = ""
+                    try:
+                        detail = (await resp.json()).get("message", "")
+                    except Exception:
+                        pass
+                    verdict = _classify_probe(resp.status, detail)
+            except Exception as e:  # noqa: BLE001
+                verdict = f"⚠️ сеть/таймаут: {e}"
+            mark = "→ " if model == YANDEX_MODEL else ""
+            lines.append(f"{mark}{model}\n{verdict}")
+            await asyncio.sleep(0.5)
+    lines += ["", f"Активная в боте: {YANDEX_MODEL}", "Проверка не тратит деньги: промт пустой, генерация не запускается."]
+    await status.edit_text("\n".join(lines))
+
+
 # ---------------- Меню и колбэки ----------------
 
 async def cmd_start(message: Message) -> None:
@@ -363,6 +424,7 @@ def main() -> None:
     dp.message.register(cmd_menu, Command("menu"))
     dp.message.register(cmd_stat, Command("stat"))
     dp.message.register(cmd_help, Command("help"))
+    dp.message.register(cmd_models, Command("models"))
     dp.callback_query.register(on_callback, F.data)
     dp.message.register(on_prompt, F.text)
     log.info("Бот запущен")
