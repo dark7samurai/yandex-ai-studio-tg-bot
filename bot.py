@@ -340,7 +340,7 @@ async def disk_ensure_dir(session: aiohttp.ClientSession, path: str) -> None:
     for seg in path.strip("/").split("/"):
         parts.append(seg)
         p = "/".join(parts)
-        async with disk_call(session, "PUT", f"{DISK_API}/resources", params={"path": f"disk:/{p}"}) as resp:
+        async with await disk_call(session, "PUT", f"{DISK_API}/resources", params={"path": f"disk:/{p}"}) as resp:
             if resp.status not in (201, 409):
                 detail = await resp.text()
                 raise RuntimeError(f"mkdir {p}: {resp.status} {detail[:200]}")
@@ -348,7 +348,7 @@ async def disk_ensure_dir(session: aiohttp.ClientSession, path: str) -> None:
 
 async def disk_upload_bytes(session: aiohttp.ClientSession, path: str, data: bytes) -> None:
     """Загрузка байтов: получить upload-URL с Диска, затем PUT на него."""
-    async with disk_call(session, "GET", f"{DISK_API}/resources/upload", params={"path": f"disk:/{path}", "overwrite": "true"}) as resp:
+    async with await disk_call(session, "GET", f"{DISK_API}/resources/upload", params={"path": f"disk:/{path}", "overwrite": "true"}) as resp:
         if resp.status != 200:
             detail = await resp.text()
             raise RuntimeError(f"upload-url {path}: {resp.status} {detail[:200]}")
@@ -360,7 +360,7 @@ async def disk_upload_bytes(session: aiohttp.ClientSession, path: str, data: byt
 
 async def disk_read_text(session: aiohttp.ClientSession, path: str) -> str:
     """Чтение файла по публичному пути (404 = файла нет, вернём пусто)."""
-    async with disk_call(session, "GET", f"{DISK_API}/resources/download", params={"path": f"disk:/{path}"}) as resp:
+    async with await disk_call(session, "GET", f"{DISK_API}/resources/download", params={"path": f"disk:/{path}"}) as resp:
         if resp.status == 404:
             return ""
         if resp.status != 200:
