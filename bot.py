@@ -10,6 +10,7 @@
 Команды: /start, /menu, /stat, /help, /models, /prompts
 Меню (инлайн-кнопки): Старт|Перезапуск, Аспект, Качество (Стандарт/HD/2K), Промты, Статистика, Инструкция по промтам, Оживить арт (ссылки на сервисы), Техническое (биллинг для владельца, репозиторий), Справка.
 Под свежей картинкой — кнопка «⭐ Сохранить промт» (один тап — промт в списке).
+Серия: «⚡ Серия» под свежей картинкой или в карточке промта — N прогонов одним промтом (1/2/3/4/5/6/12/18/24) с подтверждением цены; каждая картинка — в чат и на Диск.
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
 Настройки, статистика и сохранённые промты живут в /app/data/art_store.json (переживают рестарты).
 """
@@ -255,6 +256,9 @@ HELP_TEXT = (
     "  изменить текст или удалить.\n"
     "• ⭐ Сохранить промт — кнопка под свежей картинкой: один тап —\n"
     "  промт попадает в 📝 Промты.\n"
+    "• ⚡ Серия — N прогонов одним промтом (1/2/3/4/5/6/12/18/24):\n"
+    "  кнопка под свежей картинкой или в карточке промта; каждая картинка\n"
+    "  уходит в чат и на Диск, оплата за каждый прогон (~2,23 ₽).\n"
     "• /models — проверить, какие модели доступны ключу.\n"
     "• ⚙️ Техническое — биллинг (для владельца) и репозиторий бота.\n"
     "• 📖 Инструкция — как писать промты, чтобы получать то, что хочешь.\n"
@@ -344,6 +348,11 @@ PAGE_SIZE = 8             # промтов на страницу списка
 # in-memory состояния (не переживают рестарт — это ок для личного бота)
 PENDING_SAVE: dict = {}   # uid -> {"mid": id фото с кнопкой, "prompt": текст}
 PENDING_EDIT: dict = {}   # uid -> id промта в режиме правки текста
+
+# Серия прогонов: N картинок одним промтом (выбор 1/2/3/4/5/6/12/18/24)
+SERIES_RUNS = (1, 2, 3, 4, 5, 6, 12, 18, 24)
+PRICE_PER_RUN = 2.23      # ₽ за прогон (тариф aliceai-image-art-3.0)
+PENDING_SERIES: dict = {}  # uid -> {"prompt", "aspect", "quality", "n"}
 
 
 def prompts_list() -> list:
@@ -435,12 +444,21 @@ def kb_prompt_detail(pid: str) -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(text="🎨 Сгенерить", callback_data=f"pgen:{pid}"),
-                InlineKeyboardButton(text="✏️ Изменить", callback_data=f"pedit:{pid}"),
+                InlineKeyboardButton(text="⚡ Серия", callback_data=f"seri:src:{pid}"),
             ],
-            [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"pdel:{pid}")],
+            [InlineKeyboardButton(text="✏️ Изменить", callback_data=f"pedit:{pid}"),
+             InlineKeyboardButton(text="🗑 Удалить", callback_data=f"pdel:{pid}")],
             [InlineKeyboardButton(text="← К списку промтов", callback_data="prompts")],
         ]
     )
+
+
+def kb_series() -> InlineKeyboardMarkup:
+    rows = []
+    for chunk in ((1, 2, 3, 4), (5, 6, 12), (18, 24)):
+        rows.append([InlineKeyboardButton(text=f"×{n}", callback_data=f"seri:run:{n}") for n in chunk])
+    rows.append([InlineKeyboardButton(text="← Отмена", callback_data="seri:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 # ---------------- Бэкап: Яндекс Диск + канал ----------------
@@ -605,7 +623,10 @@ async def generate_and_send(
     if from_saved:
         caption = f"🎨 из промтов · {caption}"
     kb = None if from_saved else InlineKeyboardMarkup(
-        inline_keyboard=[[InlineKeyboardButton(text="⭐ Сохранить промт", callback_data="psave")]]
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Сохранить промт", callback_data="psave")],
+            [InlineKeyboardButton(text="⚡ Серия прогонов", callback_data="seri:src:photo")],
+        ]
     )
     photo = await message.answer_photo(
         BufferedInputFile(img, filename="art.jpg"),
@@ -633,6 +654,59 @@ async def generate_and_send(
 
     if not from_saved:
         PENDING_SAVE[u.id] = {"mid": photo.message_id, "prompt": prompt}
+
+
+async def series_run(message: Message, spec: dict, user=None) -> None:
+    """Серия прогонов одного промта: N картинок подряд, каждая в чат и на Диск."""
+    u = user or message.from_user
+    prompt, aspect, quality, n = spec["prompt"], spec["aspect"], spec["quality"], spec["n"]
+    if len(prompt) > MAX_PROMPT:
+        prompt = prompt[:MAX_PROMPT]
+    size = compute_size(aspect, quality)
+    status = await message.answer(f"⚡ Серия ×{n} — стартую")
+    ok = 0
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
+        for i in range(1, n + 1):
+            try:
+                await status.edit_text(f"⚡ Прогон {i}/{n} — рисую {size}…")
+            except Exception:
+                pass
+            try:
+                img = await generate_image(session, prompt, size)
+            except Exception as e:  # noqa: BLE001
+                log.exception("Ошибка серии, прогон %s/%s", i, n)
+                bump_stats(False, quality, prompt)
+                try:
+                    await status.edit_text(f"⚡ Прогон {i}/{n} не вышел: {e}\nСерия остановлена. Готово: {ok}/{n}.")
+                except Exception:
+                    await message.answer(f"Прогон {i}/{n} не вышел: {e}. Готово: {ok}/{n}.")
+                return
+            bump_stats(True, quality, prompt)
+            ok += 1
+            try:
+                await bot.send_chat_action(message.chat.id, "upload_photo")
+            except Exception:
+                pass
+            await message.answer_photo(
+                BufferedInputFile(img, filename=f"art_{i}.jpg"),
+                caption=f"⚡ серия {i}/{n} · промт: {prompt[:180]}",
+            )
+            meta = {
+                "ts": dt.datetime.now().isoformat(timespec="seconds"),
+                "user_id": u.id,
+                "username": u.username or "",
+                "prompt": prompt,
+                "model": YANDEX_MODEL,
+                "size": size,
+                "aspect": aspect,
+                "quality": quality,
+                "series": f"{i}/{n}",
+            }
+            await backup_art(img, meta)
+    try:
+        await status.edit_text(f"✅ Серия ×{n}: {ok} картинок готово, все с промтами на Диске.")
+    except Exception:
+        pass
 
 
 async def on_prompt(message: Message) -> None:
@@ -876,6 +950,62 @@ async def on_callback(query: CallbackQuery) -> None:
         await query.answer("Удалено")
         text = prompts_view_text(0)
         kb = kb_prompts(0)
+    elif data == "seri:cancel":
+        PENDING_SERIES.pop(uid, None)
+        text = "Серию отменил."
+        kb = kb_root()
+    elif data.startswith("seri:src:"):
+        source = data.split(":", 2)[2]
+        if source == "photo":
+            st = PENDING_SAVE.get(uid)
+            if not st or st.get("mid") != query.message.message_id:
+                await query.answer("Кнопка устарела — серия работает под свежей картинкой")
+                return
+            prompt = st["prompt"]
+        else:
+            p = find_prompt(source)
+            if p is None:
+                await query.answer("Промт уже удалён")
+                return
+            prompt = p["text"]
+        s = get_settings(uid)
+        PENDING_SERIES[uid] = {"prompt": prompt, "aspect": s["aspect"], "quality": s["quality"]}
+        text = f"⚡ Серия — сколько прогонов одним промтом?\n\nПромт: {prompt[:120]}"
+        kb = kb_series()
+    elif data.startswith("seri:run:"):
+        try:
+            n = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            n = 0
+        if n not in SERIES_RUNS:
+            await query.answer()
+            return
+        spec = PENDING_SERIES.get(uid)
+        if not spec:
+            await query.answer("Сессия устарела — выбери промт заново")
+            return
+        spec["n"] = n
+        cost = round(n * PRICE_PER_RUN)
+        text = f"⚡ Серия ×{n} — примерно {cost} ₽.\n\nЗапускаем?"
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="▶️ Погнали", callback_data=f"seri:go:{n}")],
+                [InlineKeyboardButton(text="← Отмена", callback_data="seri:cancel")],
+            ]
+        )
+    elif data.startswith("seri:go:"):
+        try:
+            n = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            n = 0
+        spec = PENDING_SERIES.pop(uid, None)
+        if not spec or n not in SERIES_RUNS or spec.get("n") != n:
+            await query.answer("Сессия устарела — начни серию заново")
+            return
+        spec["n"] = n
+        await query.answer()
+        await series_run(query.message, spec, user=query.from_user)
+        return
 
     if text is not None:
         try:
