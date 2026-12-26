@@ -16,6 +16,7 @@
 import asyncio
 import base64
 import datetime as dt
+import hashlib
 import json
 import logging
 import os
@@ -74,6 +75,19 @@ URL_SHEDEV_RUM = "https://shedevrum.ai"
 URL_YANDEX_AI = "https://yandex.com.tr/ai"
 URL_BROWSER = "https://browser.yandex.ru"
 URL_YA = "https://ya.ru"
+
+# ---------------- Бэкап: Диск + канал ----------------
+# Каждый арт: Диск (полный бэкап: jpg + json + index.jsonl) + приватный ТГ-канал (лента).
+# Fail-open: если Диск или канал недоступны — ошибка глотается, генерация не страдает.
+# env: DISK_ENABLED (по умолчанию 1), DISK_OAUTH_TOKEN (или YANDEX_OAUTH_TOKEN),
+# DISK_ROOT, CHANNEL_ID
+
+DISK_ENABLED = os.getenv("DISK_ENABLED", "1") == "1"
+DISK_TOKEN = os.getenv("DISK_OAUTH_TOKEN", "") or os.getenv("YANDEX_OAUTH_TOKEN", "")
+DISK_ROOT = os.getenv("DISK_ROOT", "ИИ/Yandex AI Studio/Bot TG")
+CHANNEL_ID = os.getenv("CHANNEL_ID", "")
+
+DISK_API = "https://cloud-api.yandex.net/v1/disk"
 
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
@@ -312,6 +326,87 @@ def bump_stats(success: bool, quality: str, prompt: str) -> None:
     _save_store(STORE)
 
 
+# ---------------- Бэкап: Яндекс Диск + канал ----------------
+
+async def disk_call(session: aiohttp.ClientSession, method: str, url: str, **kw):
+    headers = kw.pop("headers", {})
+    headers["Authorization"] = f"OAuth {DISK_TOKEN}"
+    return await session.request(method, url, headers=headers, **kw)
+
+
+async def disk_ensure_dir(session: aiohttp.ClientSession, path: str) -> None:
+    """Создаёт вложенные папки (идемпотентно: 409 = уже есть — не ошибка)."""
+    parts = []
+    for seg in path.strip("/").split("/"):
+        parts.append(seg)
+        p = "/".join(parts)
+        async with disk_call(session, "PUT", f"{DISK_API}/resources", params={"path": f"disk:/{p}"}) as resp:
+            if resp.status not in (201, 409):
+                detail = await resp.text()
+                raise RuntimeError(f"mkdir {p}: {resp.status} {detail[:200]}")
+
+
+async def disk_upload_bytes(session: aiohttp.ClientSession, path: str, data: bytes) -> None:
+    """Загрузка байтов: получить upload-URL с Диска, затем PUT на него."""
+    async with disk_call(session, "GET", f"{DISK_API}/resources/upload", params={"path": f"disk:/{path}", "overwrite": "true"}) as resp:
+        if resp.status != 200:
+            detail = await resp.text()
+            raise RuntimeError(f"upload-url {path}: {resp.status} {detail[:200]}")
+        href = (await resp.json())["href"]
+    async with session.put(href, data=data) as r:
+        if r.status not in (200, 201):
+            raise RuntimeError(f"upload {path}: {r.status} {(await r.text())[:200]}")
+
+
+async def disk_read_text(session: aiohttp.ClientSession, path: str) -> str:
+    """Чтение файла по публичному пути (404 = файла нет, вернём пусто)."""
+    async with disk_call(session, "GET", f"{DISK_API}/resources/download", params={"path": f"disk:/{path}"}) as resp:
+        if resp.status == 404:
+            return ""
+        if resp.status != 200:
+            raise RuntimeError(f"download-url {path}: {resp.status}")
+        href = (await resp.json())["href"]
+    async with session.get(href) as r:
+        if r.status == 404:
+            return ""
+        if r.status != 200:
+            raise RuntimeError(f"download {path}: {r.status}")
+        return await r.text()
+
+
+def disk_art_filename(ts_iso: str, img: bytes) -> str:
+    h = hashlib.md5(img).hexdigest()[:8]
+    stamp = ts_iso.replace("-", "").replace(":", "")
+    return f"{stamp}-{h}.jpg"
+
+
+async def backup_art(img: bytes, meta: dict) -> None:
+    """Полный бэкап одной генерации: Диск + канал. Ошибки не ломают бота."""
+    try:
+        day = meta["ts"][:10]
+        fname = disk_art_filename(meta["ts"], img)
+        base = f"{DISK_ROOT}/{day}"
+        json_line = json.dumps({**meta, "file": f"{day}/{fname}"}, ensure_ascii=False)
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as session:
+            if DISK_ENABLED and DISK_TOKEN:
+                await disk_ensure_dir(session, DISK_ROOT)
+                await disk_ensure_dir(session, base)
+                await disk_upload_bytes(session, f"{base}/{fname}", img)
+                meta_file = f"{base}/{fname[:-4]}.json"
+                await disk_upload_bytes(session, meta_file, json.dumps(meta, ensure_ascii=False).encode("utf-8"))
+                cur = await disk_read_text(session, f"{DISK_ROOT}/index.jsonl")
+                await disk_upload_bytes(session, f"{DISK_ROOT}/index.jsonl", (cur + json_line + "\n").encode("utf-8"))
+                log.info("Бэкап на Диск ок: %s/%s", day, fname)
+
+            if CHANNEL_ID:
+                caption = f"{meta.get('prompt', '')[:900]}\n\n{meta.get('model')} · {meta.get('size')} · {meta.get('aspect')} · {meta.get('quality')}"
+                await bot.send_photo(CHANNEL_ID, BufferedInputFile(img, filename=fname), caption=caption)
+                log.info("Пост в канал ок: %s", fname)
+    except Exception:
+        log.exception("Ошибка бэкапа (пропускаю — генерация не страдает)")
+
+
 # ---------------- Генерация ----------------
 
 async def generate_image(session: aiohttp.ClientSession, prompt: str, size: str) -> bytes:
@@ -393,6 +488,18 @@ async def on_prompt(message: Message) -> None:
     await status.delete()
     if truncated:
         await message.answer("Промт длиннее 480 символов — обрезал до лимита API.")
+
+    meta = {
+        "ts": dt.datetime.now().isoformat(timespec="seconds"),
+        "user_id": message.from_user.id,
+        "username": message.from_user.username or "",
+        "prompt": prompt,
+        "model": YANDEX_MODEL,
+        "size": size,
+        "aspect": aspect,
+        "quality": s["quality"],
+    }
+    await backup_art(img, meta)
 
 
 # ---------------- Проверка моделей ----------------
