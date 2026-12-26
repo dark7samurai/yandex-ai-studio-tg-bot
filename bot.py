@@ -7,23 +7,23 @@
   YANDEX_API_KEY   — API-ключ сервисного аккаунта Yandex Cloud
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
-Формат промта: просто текст — рисуется в текущем аспекте (по умолчанию 1:1).
-Команда /size — меню выбора аспекта (запоминается).
-Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в сообщении перекрывает аспект для одного промта.
+Команды: /start, /menu, /stat, /help
+Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Справка.
+Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
+Настройки и статистика живут в /app/data/art_store.json (переживают рестарты).
 """
 
 import asyncio
 import base64
+import datetime as dt
+import json
 import logging
 import os
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BufferedInputFile, KeyboardButton, Message, ReplyKeyboardMarkup
+from aiogram.types import BufferedInputFile, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 logging.basicConfig(
     level=logging.INFO,
@@ -35,7 +35,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 YANDEX_API_KEY = os.environ["YANDEX_API_KEY"]
 FOLDER_ID = os.environ["YANDEX_FOLDER_ID"]
 
-# OpenAI-совместимый Images API AI Studio (актуальный путь генерации картинок)
+# OpenAI-совместимый Images API AI Studio
 IMAGES_URL = "https://ai.api.cloud.yandex.net/v1/images/generations"
 
 MAX_PROMPT = 480          # лимит промта Images API — 500 символов
@@ -44,45 +44,171 @@ REQUEST_TIMEOUT = 180     # сек макс. ожидания ответа API
 # Модель задаётся через env; по умолчанию — актуальная Alice AI ART 3.0
 YANDEX_MODEL = os.getenv("YANDEX_MODEL", "aliceai-image-art-3.0")
 
-# Доступные размеры Images API -> маппинг соотношений
-SIZE_MAP = {
-    "1:1": "1024x1024",
-    "16:9": "1792x1024",
-    "9:16": "1024x1792",
-    "4:3": "1024x1024",   # ближайший поддерживаемый размер
-    "3:4": "1024x1024",
-}
+# Хранилище (переживает рестарты): настройки + статистика
+DATA_DIR = os.getenv("DATA_DIR", "/app/data")
+STORE_PATH = os.path.join(DATA_DIR, "art_store.json")
+
+ASPECTS = {"1:1": (1, 1), "4:3": (4, 3), "3:4": (3, 4), "16:9": (16, 9), "9:16": (9, 16)}
+ASPECT_LABELS = {"1:1": "квадрат", "4:3": "альбомный", "3:4": "портретный", "16:9": "широкий", "9:16": "высокий"}
+QUALITY_BASE = {"std": 1024, "hd": 1536, "2k": 2048}
+QUALITY_LABELS = {"std": "Стандарт (~1024)", "hd": "HD (~1536)", "2k": "2K (~2048, эксперимент)"}
 
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
-# Выбранный аспект по умолчанию: user_id -> "16:9" и т.п. (живёт в памяти, при рестарте сбрасывается на 1:1)
-user_aspect: dict[int, str] = {}
+
+# ---------------- Хранилище ----------------
+
+def _default_store() -> dict:
+    return {
+        "settings": {},
+        "stats": {
+            "total": 0,
+            "failures": 0,
+            "by_date": {},
+            "by_quality": {},
+            "recent": [],
+        },
+    }
 
 
-class AspectStates(StatesGroup):
-    choosing = State()
+def _load_store() -> dict:
+    try:
+        with open(STORE_PATH, "r", encoding="utf-8") as f:
+            store = json.load(f)
+        store.setdefault("settings", {})
+        store.setdefault("stats", _default_store()["stats"])
+        return store
+    except Exception:
+        return _default_store()
 
 
-def parse_ratio(text: str, default: str = "1:1") -> tuple[str, str, str]:
-    """Из '16:9 космос' -> ('16', '9', 'космос'). Иначе — default и текст целиком."""
-    parts = text.split(maxsplit=1)
-    if parts and parts[0] in SIZE_MAP:
-        wr, hr = parts[0].split(":")
-        return wr, hr, (parts[1] if len(parts) > 1 else "")
-    wr, hr = default.split(":")
-    return wr, hr, text
+def _save_store(store: dict) -> None:
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(STORE_PATH, "w", encoding="utf-8") as f:
+            json.dump(store, f, ensure_ascii=False)
+    except Exception:
+        log.exception("Не удалось сохранить art_store.json")
 
 
-def size_keyboard() -> ReplyKeyboardMarkup:
-    rows = [
-        [KeyboardButton(text=r) for r in ("1:1", "4:3", "3:4")],
-        [KeyboardButton(text=r) for r in ("16:9", "9:16")],
-        [KeyboardButton(text="/cancel")],
+STORE = _load_store()
+
+
+def get_settings(user_id: int) -> dict:
+    s = STORE["settings"].setdefault(str(user_id), {"aspect": "1:1", "quality": "std"})
+    s.setdefault("aspect", "1:1")
+    s.setdefault("quality", "std")
+    return s
+
+
+def compute_size(aspect: str, quality: str) -> str:
+    base = QUALITY_BASE.get(quality, 1024)
+    w, h = ASPECTS.get(aspect, (1, 1))
+    if w >= h:
+        width = base
+        height = int(round(base * h / w / 8.0)) * 8
+    else:
+        height = base
+        width = int(round(base * w / h / 8.0)) * 8
+    return f"{max(width, 256)}x{max(height, 256)}"
+
+
+def fmt_settings(user_id: int) -> str:
+    s = get_settings(user_id)
+    return f"{s['aspect']} ({ASPECT_LABELS[s['aspect']]}) · {QUALITY_LABELS[s['quality']]} → {compute_size(s['aspect'], s['quality'])}"
+
+
+# ---------------- Клавиатуры меню ----------------
+
+def kb_root() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📐 Аспект", callback_data="aspect")],
+            [InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality")],
+            [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
+            [InlineKeyboardButton(text="ℹ️ Справка", callback_data="help")],
+        ]
+    )
+
+
+def kb_aspects() -> InlineKeyboardMarkup:
+    rows = []
+    pairs = list(ASPECTS.items())
+    for i in range(0, len(pairs), 2):
+        row = [InlineKeyboardButton(text=f"{k} · {ASPECT_LABELS[k]}", callback_data=f"aspect:{k}") for k, _ in pairs[i:i + 2]]
+        rows.append(row)
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def kb_quality() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Стандарт ~1024", callback_data="quality:std")],
+            [InlineKeyboardButton(text="HD ~1536", callback_data="quality:hd")],
+            [InlineKeyboardButton(text="2K ~2048 (эксперимент)", callback_data="quality:2k")],
+            [InlineKeyboardButton(text="← Назад", callback_data="menu")],
+        ]
+    )
+
+
+def kb_back() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="← Назад", callback_data="menu")]])
+
+
+HELP_TEXT = (
+    "ℹ️ Как пользоваться\n\n"
+    "• Прислал промт — получаешь картинку в текущем аспекте и качестве.\n"
+    "• Префикс в промте задаёт аспект для одного промта:\n"
+    "  «16:9 дракон на закате» — широкий кадр.\n"
+    "• /menu — настройки, статистика и справка.\n"
+    "• /stat — статистика генераций.\n\n"
+    "Официальные размеры Images API: 1024×1024, 1536×1024, 1024×1536.\n"
+    "Нестандартные размеры (например, 2K) — эксперимент: если Яндекс их не примет,\n"
+    "покажу его ответ дословно."
+)
+
+
+def stats_text() -> str:
+    st = STORE["stats"]
+    today = dt.date.today().isoformat()
+    week_ago = (dt.date.today() - dt.timedelta(days=7)).isoformat()
+    today_n = st["by_date"].get(today, 0)
+    week_n = sum(n for d, n in st["by_date"].items() if d >= week_ago)
+    fav = max(st["by_quality"], key=st["by_quality"].get) if st["by_quality"] else "—"
+    lines = [
+        "📊 Статистика артов",
+        "",
+        f"Всего сгенерировано: {st['total']}",
+        f"Сегодня: {today_n}",
+        f"За 7 дней: {week_n}",
+        f"Неудачных попыток: {st['failures']}",
+        f"Любимое качество: {QUALITY_LABELS.get(fav, fav)}",
     ]
-    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
+    if st["recent"]:
+        lines += ["", "Последние промты:"]
+        for item in st["recent"][-5:][::-1]:
+            lines.append(f"• [{item.get('ts', '?')[:16]}] {item.get('prompt', '')[:80]}")
+    return "\n".join(lines)
 
 
-async def _generate_and_send(message: Message, wr: str, hr: str, prompt: str, status: Message) -> None:
+def bump_stats(success: bool, quality: str, prompt: str) -> None:
+    st = STORE["stats"]
+    if success:
+        st["total"] += 1
+        today = dt.date.today().isoformat()
+        st["by_date"][today] = st["by_date"].get(today, 0) + 1
+        st["by_quality"][quality] = st["by_quality"].get(quality, 0) + 1
+        st["recent"].append({"ts": dt.datetime.now().isoformat(timespec="seconds"), "prompt": prompt})
+        st["recent"] = st["recent"][-10:]
+    else:
+        st["failures"] += 1
+    _save_store(STORE)
+
+
+# ---------------- Генерация ----------------
+
+async def generate_image(session: aiohttp.ClientSession, prompt: str, size: str) -> bytes:
     headers = {
         "Authorization": f"Api-Key {YANDEX_API_KEY}",
         "Content-Type": "application/json",
@@ -90,90 +216,46 @@ async def _generate_and_send(message: Message, wr: str, hr: str, prompt: str, st
     body = {
         "model": f"art://{FOLDER_ID}/{YANDEX_MODEL}",
         "prompt": prompt,
-        "size": SIZE_MAP.get(f"{wr}:{hr}", "1024x1024"),
+        "size": size,
     }
 
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
-            async with session.post(IMAGES_URL, json=body, headers=headers) as resp:
-                if resp.status != 200:
-                    detail = ""
-                    try:
-                        detail = (await resp.json()).get("message", "")
-                    except Exception:
-                        pass
-                    hints = {
-                        401: "Yandex отклонил ключ (401) — проверь YANDEX_API_KEY",
-                        403: "Нет прав на генерацию (403)",
-                        404: "Эндпоинт или модель не найдены (404)",
-                        429: "Лимит запросов (429) — подожди минуту",
-                    }
-                    msg = hints.get(resp.status, f"Ошибка API {resp.status}")
-                    raise RuntimeError(f"{msg} | Яндекс сказал: {detail}")
-                data = await resp.json()
+    async with session.post(IMAGES_URL, json=body, headers=headers) as resp:
+        if resp.status != 200:
+            detail = ""
+            try:
+                detail = (await resp.json()).get("message", "")
+            except Exception:
+                pass
+            hints = {
+                401: "Yandex отклонил ключ (401) — проверь YANDEX_API_KEY",
+                403: "Нет прав на генерацию (403)",
+                404: "Эндпоинт или модель не найдены (404)",
+                429: "Лимит запросов (429) — подожди минуту",
+            }
+            msg = hints.get(resp.status, f"Ошибка API {resp.status}")
+            raise RuntimeError(f"{msg} | Яндекс сказал: {detail}")
+        data = await resp.json()
 
-        items = data.get("data") or []
-        if not items or not items[0].get("b64_json"):
-            raise RuntimeError(f"Яндекс вернул ответ без картинки: {str(data)[:300]}")
-        img = base64.b64decode(items[0]["b64_json"])
-    except Exception as e:  # noqa: BLE001
-        log.exception("Ошибка генерации")
-        await status.edit_text(f"Не вышло: {e}")
+    items = data.get("data") or []
+    if not items or not items[0].get("b64_json"):
+        raise RuntimeError(f"Яндекс вернул ответ без картинки: {str(data)[:300]}")
+    return base64.b64decode(items[0]["b64_json"])
+
+
+async def on_prompt(message: Message) -> None:
+    text = message.text.strip()
+    if text.startswith("/"):
+        await message.answer("Неизвестная команда. Попробуй /menu")
         return
 
-    caption = f"промт: {prompt[:200]}"
-    await message.answer_photo(
-        BufferedInputFile(img, filename="art.jpg"),
-        caption=caption,
-    )
-    await status.delete()
+    s = get_settings(message.from_user.id)
+    aspect = s["aspect"]
+    prompt = text
+    parts = text.split(maxsplit=1)
+    if parts and parts[0] in ASPECTS and len(parts) > 1:
+        aspect = parts[0]
+        prompt = parts[1]
 
-
-async def cmd_start(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer(
-        "Привет! Это личный арт-бот.\n"
-        "Просто пришли промт — верну картинку (Alice AI ART).\n\n"
-        "/size — выбрать соотношение сторон (1:1, 4:3, 3:4, 16:9, 9:16).\n"
-        "Выбор запоминается; префиксом («16:9 промт…») можно задать аспект для одного промта."
-    )
-
-
-async def cmd_size(message: Message, state: FSMContext) -> None:
-    current = user_aspect.get(message.from_user.id, "1:1")
-    await state.set_state(AspectStates.choosing)
-    await message.answer(
-        f"Текущий аспект по умолчанию: {current}.\n"
-        "Выбери новый — он станет дефолтом для следующих промтов.\n"
-        "/cancel — оставить как есть.",
-        reply_markup=size_keyboard(),
-    )
-
-
-async def cmd_cancel(message: Message, state: FSMContext) -> None:
-    await state.clear()
-    await message.answer("Ок, ничего не меняю.", reply_markup=ReplyKeyboardMarkup(keyboard=[], resize_keyboard=True))
-
-
-async def on_aspect_choice(message: Message, state: FSMContext) -> None:
-    choice = message.text.strip()
-    if choice in SIZE_MAP:
-        user_aspect[message.from_user.id] = choice
-        await state.clear()
-        await message.answer(
-            f"Принято: {choice} — теперь это дефолт.\n"
-            "Обычный промт нарисуется в нём; «16:9 промт…» перекроет для одного сообщения.",
-            reply_markup=ReplyKeyboardMarkup(keyboard=[], resize_keyboard=True),
-        )
-        return
-    if choice.startswith("/"):
-        return  # команды обработает router ниже
-    await message.answer("Выбери вариант из кнопок или /cancel.")
-
-
-async def on_prompt(message: Message, state: FSMContext) -> None:
-    default = user_aspect.get(message.from_user.id, "1:1")
-    wr, hr, prompt = parse_ratio(message.text.strip(), default)
     if not prompt:
         await message.answer("Пустой промт. Напиши, что нарисовать)")
         return
@@ -183,24 +265,105 @@ async def on_prompt(message: Message, state: FSMContext) -> None:
         prompt = prompt[:MAX_PROMPT]
         truncated = True
 
-    log.info("Промт от %s (%s): %s", message.from_user.id, f"{wr}:{hr}", prompt[:80])
+    size = compute_size(aspect, s["quality"])
+    log.info("Промт от %s (%s@%s): %s", message.from_user.id, aspect, s["quality"], prompt[:80])
     await bot.send_chat_action(message.chat.id, "upload_photo")
-    status = await message.answer(f"Рисую ({wr}:{hr})…")
+    status = await message.answer(f"Рисую {size}…")
 
-    await _generate_and_send(message, wr, hr, prompt, status)
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
+            img = await generate_image(session, prompt, size)
+        bump_stats(True, s["quality"], prompt)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Ошибка генерации")
+        bump_stats(False, s["quality"], prompt)
+        await status.edit_text(f"Не вышло: {e}")
+        return
 
+    await message.answer_photo(
+        BufferedInputFile(img, filename="art.jpg"),
+        caption=f"промт: {prompt[:200]}",
+    )
+    await status.delete()
     if truncated:
         await message.answer("Промт длиннее 480 символов — обрезал до лимита API.")
+
+
+# ---------------- Меню и колбэки ----------------
+
+async def cmd_start(message: Message) -> None:
+    await message.answer(
+        "Привет! Это личный арт-бот (Alice AI ART).\n"
+        "Просто пришли промт — верну картинку.\n\n"
+        "/menu — настройки, статистика, справка."
+    )
+
+
+async def cmd_menu(message: Message) -> None:
+    await message.answer(f"🎛 Главное меню\n\nТекущие настройки: {fmt_settings(message.from_user.id)}", reply_markup=kb_root())
+
+
+async def cmd_stat(message: Message) -> None:
+    await message.answer(stats_text())
+
+
+async def cmd_help(message: Message) -> None:
+    await message.answer(HELP_TEXT)
+
+
+async def on_callback(query: CallbackQuery) -> None:
+    data = query.data or ""
+    uid = query.from_user.id
+    text, kb = None, None
+
+    if data == "menu":
+        text = f"🎛 Главное меню\n\nТекущие настройки: {fmt_settings(uid)}"
+        kb = kb_root()
+    elif data == "aspect":
+        text = f"📐 Выбери аспект.\nСейчас: {get_settings(uid)['aspect']}"
+        kb = kb_aspects()
+    elif data == "quality":
+        text = f"🖼 Выбери качество (разрешение).\nСейчас: {QUALITY_LABELS[get_settings(uid)['quality']]}"
+        kb = kb_quality()
+    elif data == "stats":
+        text = stats_text()
+        kb = kb_back()
+    elif data == "help":
+        text = HELP_TEXT
+        kb = kb_back()
+    elif data.startswith("aspect:"):
+        key = data.split(":", 1)[1]
+        if key in ASPECTS:
+            get_settings(uid)["aspect"] = key
+            _save_store(STORE)
+            text = f"✅ Аспект: {key} ({ASPECT_LABELS[key]}).\nКачество: {QUALITY_LABELS[get_settings(uid)['quality']]} → {compute_size(key, get_settings(uid)['quality'])}"
+            kb = kb_root()
+    elif data.startswith("quality:"):
+        key = data.split(":", 1)[1]
+        if key in QUALITY_BASE:
+            get_settings(uid)["quality"] = key
+            _save_store(STORE)
+            s = get_settings(uid)
+            text = f"✅ Качество: {QUALITY_LABELS[key]}.\nАспект: {s['aspect']} → {compute_size(s['aspect'], key)}"
+            kb = kb_root()
+
+    if text is not None:
+        try:
+            await query.message.edit_text(text, reply_markup=kb)
+        except Exception:
+            await query.message.answer(text, reply_markup=kb)
+    await query.answer()
 
 
 def main() -> None:
     global bot
     bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
+    dp = Dispatcher()
     dp.message.register(cmd_start, CommandStart())
-    dp.message.register(cmd_size, Command("size"))
-    dp.message.register(cmd_cancel, Command("cancel"))
-    dp.message.register(on_aspect_choice, AspectStates.choosing)
+    dp.message.register(cmd_menu, Command("menu"))
+    dp.message.register(cmd_stat, Command("stat"))
+    dp.message.register(cmd_help, Command("help"))
+    dp.callback_query.register(on_callback, F.data)
     dp.message.register(on_prompt, F.text)
     log.info("Бот запущен")
     asyncio.run(dp.start_polling(bot))
