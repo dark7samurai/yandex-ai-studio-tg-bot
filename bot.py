@@ -7,8 +7,8 @@
   YANDEX_API_KEY   — API-ключ сервисного аккаунта Yandex Cloud
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
-Команды: /start, /menu, /stat, /help, /models, /balance
-Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Баланс, Оживить, ссылки (Шедеврум, Yandex AI), Справка.
+Команды: /start, /menu, /stat, /help, /models
+Меню (инлайн-кнопки): Аспект, Качество (Стандарт/HD/2K), Статистика, Биллинг (ссылка), Оживить, ссылки (Шедеврум, Yandex AI), Справка.
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
 Настройки и статистика живут в /app/data/art_store.json (переживают рестарты).
 """
@@ -34,10 +34,6 @@ log = logging.getLogger("tg-art-bot")
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 YANDEX_API_KEY = os.environ["YANDEX_API_KEY"]
 FOLDER_ID = os.environ["YANDEX_FOLDER_ID"]
-
-# OAuth-токен для Billing API (он не принимает Api-Key). Необязателен,
-# но без него /balance вернёт 401 от Billing API.
-YANDEX_OAUTH_TOKEN = os.getenv("YANDEX_OAUTH_TOKEN", "")
 
 # OpenAI-совместимый Images API AI Studio
 IMAGES_URL = "https://ai.api.cloud.yandex.net/v1/images/generations"
@@ -68,11 +64,9 @@ MODEL_CANDIDATES = [
 
 # Внешние сервисы Яндекса для кнопок меню
 URL_AISTUDIO = "https://aistudio.yandex.ru/ru"
+URL_BILLING = "https://billing.yandex.cloud/"
 URL_SHEDEV_RUM = "https://shedevrum.ai"
 URL_YANDEX_AI = "https://yandex.com.tr/ai"
-
-# Billing API (баланс биллинг-аккаунта)
-BILLING_URL = "https://billing.api.cloud.yandex.net/billing/v1/billingAccounts"
 
 bot: Bot = None  # noqa: N816 — инициализируется в main()
 
@@ -147,7 +141,7 @@ def kb_root() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="📐 Аспект", callback_data="aspect")],
             [InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality")],
             [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
-            [InlineKeyboardButton(text="💰 Баланс", callback_data="balance")],
+            [InlineKeyboardButton(text="💳 Биллинг Яндекса", url=URL_BILLING)],
             [InlineKeyboardButton(text="🎬 Оживить", callback_data="animate")],
             [InlineKeyboardButton(text="🔮 Шедеврум", url=URL_SHEDEV_RUM)],
             [
@@ -211,7 +205,7 @@ HELP_TEXT = (
     "• /menu — настройки, статистика и справка.\n"
     "• /stat — статистика генераций.\n"
     "• /models — проверить, какие модели доступны ключу.\n"
-    "• /balance — баланс биллинг-аккаунта (остаток гранта).\n"
+    "• 💳 Биллинг — панель расходов и баланс в Яндекс Облаке (кнопка в меню).\n"
     "• 🎬 Оживить картинку — через API недоступно: видеогенерация есть\n"
     "  в Алисе AI Студии, Шедевруме и Yandex AI (кнопка ведёт к ним).\n\n"
     "Официальные размеры Images API: 1024×1024, 1536×1024, 1024×1536.\n"
@@ -391,60 +385,6 @@ async def cmd_models(message: Message) -> None:
     await status.edit_text("\n".join(lines))
 
 
-# ---------------- Баланс облака ----------------
-
-def _fmt_amount(value) -> str:
-    if isinstance(value, (int, float)):
-        s = f"{value:,.2f}".replace(",", " ").replace(".", ",")
-        return s
-    return str(value) if value is not None else "—"
-
-
-async def billing_text() -> str:
-    if YANDEX_OAUTH_TOKEN:
-        auth = f"Bearer {YANDEX_OAUTH_TOKEN}"
-    else:
-        auth = f"Api-Key {YANDEX_API_KEY}"
-    headers = {
-        "Authorization": auth,
-        "Content-Type": "application/json",
-    }
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
-            async with session.get(BILLING_URL, headers=headers) as resp:
-                if resp.status != 200:
-                    detail = ""
-                    try:
-                        detail = (await resp.json()).get("message", "")
-                    except Exception:
-                        pass
-                    hint = ""
-                    if resp.status == 401 and not YANDEX_OAUTH_TOKEN:
-                        hint = " Billing API не принимает Api-Key — задай env YANDEX_OAUTH_TOKEN (OAuth-токен с oauth.yandex.ru, владелец биллинг-аккаунта)."
-                    elif resp.status in (401, 403):
-                        hint = " Нужны права на биллинг-аккаунт (владелец или billing.accounts.viewer)."
-                    return f"Не вышло: HTTP {resp.status} | Яндекс сказал: {detail or '—'}{hint}"
-                data = await resp.json()
-    except Exception as e:  # noqa: BLE001
-        return f"Ошибка сети/таймаут: {e}"
-
-    accounts = data.get("billingAccounts") or []
-    if not accounts:
-        return "Биллинг-аккаунты для ключа не найдены."
-    lines = ["💰 Баланс облака", ""]
-    for a in accounts[:3]:
-        lines.append(f"• {a.get('name', '—')} [{a.get('id', '')}]")
-        lines.append(f"  Баланс: {_fmt_amount(a.get('balance'))} {a.get('currency', '')}")
-        lines.append(f"  Статус: {'активен' if a.get('active') else 'неактивен'}")
-    lines += ["", "Источник: Billing API Яндекса."]
-    return "\n".join(lines)
-
-
-async def cmd_balance(message: Message) -> None:
-    status = await message.answer("Смотрю баланс…")
-    await status.edit_text(await billing_text())
-
-
 # ---------------- Меню и колбэки ----------------
 
 async def cmd_start(message: Message) -> None:
@@ -483,9 +423,6 @@ async def on_callback(query: CallbackQuery) -> None:
         kb = kb_quality()
     elif data == "stats":
         text = stats_text()
-        kb = kb_back()
-    elif data == "balance":
-        text = await billing_text()
         kb = kb_back()
     elif data == "help":
         text = HELP_TEXT
@@ -526,7 +463,6 @@ def main() -> None:
     dp.message.register(cmd_stat, Command("stat"))
     dp.message.register(cmd_help, Command("help"))
     dp.message.register(cmd_models, Command("models"))
-    dp.message.register(cmd_balance, Command("balance"))
     dp.callback_query.register(on_callback, F.data)
     dp.message.register(on_prompt, F.text)
     log.info("Бот запущен")
