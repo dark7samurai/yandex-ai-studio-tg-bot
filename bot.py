@@ -8,9 +8,10 @@
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
 Команды: /start, /menu, /stat, /help, /models, /prompts
-Меню (инлайн-кнопки): Старт|Перезапуск, Аспект, Качество (Стандарт/HD/2K), Промты, Статистика, Инструкция по промтам, Оживить арт (ссылки на сервисы), Техническое (биллинг для владельца, репозиторий), Справка.
+Меню (инлайн-кнопки): Старт|Перезапуск, Аспект, Качество (Стандарт/HD/2K), Прогоны (сколько картинок за промт), Промты, Статистика, Инструкция по промтам, Оживить арт (ссылки на сервисы), Техническое (биллинг для владельца, репозиторий), Справка.
 Под свежей картинкой — кнопка «⭐ Сохранить промт» (один тап — промт в списке).
 Серия: «⚡ Серия» под свежей картинкой или в карточке промта — N прогонов одним промтом (1/2/3/4/5/6/12/18/24) с подтверждением цены; каждая картинка — в чат и на Диск.
+Прогоны по умолчанию: в меню «⚡ Прогоны» — каждый новый промт сам делает N прогонов (как выпадашка в webui-конструкторе).
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
 Настройки, статистика и сохранённые промты живут в /app/data/art_store.json (переживают рестарты).
 """
@@ -142,9 +143,10 @@ STORE = _load_store()
 
 
 def get_settings(user_id: int) -> dict:
-    s = STORE["settings"].setdefault(str(user_id), {"aspect": "1:1", "quality": "std"})
+    s = STORE["settings"].setdefault(str(user_id), {"aspect": "1:1", "quality": "std", "runs": 1})
     s.setdefault("aspect", "1:1")
     s.setdefault("quality", "std")
+    s.setdefault("runs", 1)
     return s
 
 
@@ -162,7 +164,7 @@ def compute_size(aspect: str, quality: str) -> str:
 
 def fmt_settings(user_id: int) -> str:
     s = get_settings(user_id)
-    return f"{s['aspect']} ({ASPECT_LABELS[s['aspect']]}) · {QUALITY_LABELS[s['quality']]} → {compute_size(s['aspect'], s['quality'])}"
+    return f"{s['aspect']} ({ASPECT_LABELS[s['aspect']]}) · {QUALITY_LABELS[s['quality']]} → {compute_size(s['aspect'], s['quality'])} · прогоны ×{s['runs']}"
 
 
 # ---------------- Клавиатуры меню ----------------
@@ -175,6 +177,7 @@ def kb_root() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📐 Аспект", callback_data="aspect"),
                 InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality"),
             ],
+            [InlineKeyboardButton(text="⚡ Прогоны (сколько картинок за промт)", callback_data="runs")],
             [
                 InlineKeyboardButton(text="📝 Промты", callback_data="prompts"),
                 InlineKeyboardButton(text="📊 Статистика", callback_data="stats"),
@@ -206,6 +209,18 @@ def kb_quality() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="← Назад", callback_data="menu")],
         ]
     )
+
+
+def kb_runs() -> InlineKeyboardMarkup:
+    """Выбор числа прогонов по умолчанию — как выпадашка прогонов в webui."""
+    rows = []
+    for chunk in ((1, 2, 3, 4), (5, 6, 12), (18, 24)):
+        rows.append([
+            InlineKeyboardButton(text=f"×{n} · ≈{round(n * PRICE_PER_RUN)} ₽", callback_data=f"runs:{n}")
+            for n in chunk
+        ])
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def kb_back() -> InlineKeyboardMarkup:
@@ -268,6 +283,8 @@ HELP_TEXT = (
     "• ⚡ Серия — N прогонов одним промтом (1/2/3/4/5/6/12/18/24):\n"
     "  кнопка под свежей картинкой или в карточке промта; каждая картинка\n"
     "  уходит в чат и на Диск, оплата за каждый прогон (~2,23 ₽).\n"
+    "• ⚡ Прогоны в меню — сколько картинок делает один промт\n"
+    "  по умолчанию (как выпадашка в конструкторе).\n"
     "• /models — чек моделей каталога (бесплатно) + сколько\n"
     "  генераций ещё доступно (оценка по гранту).\n"
     "• ⚙️ Техническое — биллинг (для владельца) и репозиторий бота.\n"
@@ -784,7 +801,10 @@ async def on_prompt(message: Message) -> None:
         await message.answer("Пустой промт. Напиши, что нарисовать)")
         return
 
-    await generate_and_send(message, prompt, aspect, s["quality"])
+    if s["runs"] > 1:
+        await series_run(message, {"prompt": prompt, "aspect": aspect, "quality": s["quality"], "n": s["runs"]})
+    else:
+        await generate_and_send(message, prompt, aspect, s["quality"])
 
 
 # ---------------- Проверка моделей ----------------
@@ -931,6 +951,26 @@ async def on_callback(query: CallbackQuery) -> None:
     elif data == "quality":
         text = f"🖼 Выбери качество (разрешение).\nСейчас: {QUALITY_LABELS[get_settings(uid)['quality']]}"
         kb = kb_quality()
+    elif data == "runs":
+        s = get_settings(uid)
+        text = (
+            "⚡ Сколько картинок делать за один промт?\n\n"
+            f"Сейчас: ×{s['runs']}.\n"
+            "Каждый прогон ≈ 2,23 ₽; все картинки уходят в чат и на Диск.\n\n"
+            "×1 — обычный режим; больше — серия автоматом."
+        )
+        kb = kb_runs()
+    elif data.startswith("runs:"):
+        try:
+            n = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            n = 0
+        if n in SERIES_RUNS:
+            s = get_settings(uid)
+            s["runs"] = n
+            _save_store(STORE)
+            text = f"✅ Прогоны по умолчанию: ×{n}."
+            kb = kb_root()
     elif data == "stats":
         text = stats_text()
         kb = kb_back()
