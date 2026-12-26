@@ -7,10 +7,11 @@
   YANDEX_API_KEY   — API-ключ сервисного аккаунта Yandex Cloud
   YANDEX_FOLDER_ID — ID каталога Yandex Cloud
 
-Команды: /start, /menu, /stat, /help, /models
-Меню (инлайн-кнопки): Старт|Перезапуск, Аспект, Качество (Стандарт/HD/2K), Статистика, Инструкция по промтам, Оживить арт (ссылки на сервисы), Техническое (биллинг для владельца, репозиторий), Справка.
+Команды: /start, /menu, /stat, /help, /models, /prompts
+Меню (инлайн-кнопки): Старт|Перезапуск, Аспект, Качество (Стандарт/HD/2K), Промты, Статистика, Инструкция по промтам, Оживить арт (ссылки на сервисы), Техническое (биллинг для владельца, репозиторий), Справка.
+Под свежей картинкой — кнопка «⭐ Сохранить промт» (один тап — промт в списке).
 Префикс «16:9 », «9:16 », «4:3 », «3:4 », «1:1 » в промте меняет аспект на один промт.
-Настройки и статистика живут в /app/data/art_store.json (переживают рестарты).
+Настройки, статистика и сохранённые промты живут в /app/data/art_store.json (переживают рестарты).
 """
 
 import asyncio
@@ -49,7 +50,7 @@ REQUEST_TIMEOUT = 180     # сек макс. ожидания ответа API
 # Модель задаётся через env; по умолчанию — актуальная Alice AI ART 3.0
 YANDEX_MODEL = os.getenv("YANDEX_MODEL", "aliceai-image-art-3.0")
 
-# Хранилище (переживает рестарты): настройки + статистика
+# Хранилище (переживает рестарты): настройки + статистика + промты
 DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 STORE_PATH = os.path.join(DATA_DIR, "art_store.json")
 
@@ -97,6 +98,7 @@ bot: Bot = None  # noqa: N816 — инициализируется в main()
 def _default_store() -> dict:
     return {
         "settings": {},
+        "prompts": [],
         "stats": {
             "total": 0,
             "failures": 0,
@@ -112,6 +114,7 @@ def _load_store() -> dict:
         with open(STORE_PATH, "r", encoding="utf-8") as f:
             store = json.load(f)
         store.setdefault("settings", {})
+        store.setdefault("prompts", [])
         store.setdefault("stats", _default_store()["stats"])
         return store
     except Exception:
@@ -164,7 +167,10 @@ def kb_root() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(text="📐 Аспект", callback_data="aspect"),
                 InlineKeyboardButton(text="🖼 Качество / разрешение", callback_data="quality"),
             ],
-            [InlineKeyboardButton(text="📊 Статистика", callback_data="stats")],
+            [
+                InlineKeyboardButton(text="📝 Промты", callback_data="prompts"),
+                InlineKeyboardButton(text="📊 Статистика", callback_data="stats"),
+            ],
             [InlineKeyboardButton(text="📖 Инструкция — как написать промт", callback_data="instruct")],
             [InlineKeyboardButton(text="🎬 Оживить арт", callback_data="animate")],
             [InlineKeyboardButton(text="⚙️ Техническое", callback_data="tech")],
@@ -245,6 +251,10 @@ HELP_TEXT = (
     "  «16:9 дракон на закате» — широкий кадр.\n"
     "• /menu — настройки, статистика и справка.\n"
     "• /stat — статистика генераций.\n"
+    "• /prompts — список сохранённых промтов: сгенерить заново,\n"
+    "  изменить текст или удалить.\n"
+    "• ⭐ Сохранить промт — кнопка под свежей картинкой: один тап —\n"
+    "  промт попадает в 📝 Промты.\n"
     "• /models — проверить, какие модели доступны ключу.\n"
     "• ⚙️ Техническое — биллинг (для владельца) и репозиторий бота.\n"
     "• 📖 Инструкция — как писать промты, чтобы получать то, что хочешь.\n"
@@ -324,6 +334,113 @@ def bump_stats(success: bool, quality: str, prompt: str) -> None:
     else:
         st["failures"] += 1
     _save_store(STORE)
+
+
+# ---------------- Менеджер промтов ----------------
+
+MAX_PROMPTS = 1000        # потолок списка промтов (личный бот, без вытеснения)
+PAGE_SIZE = 8             # промтов на страницу списка
+
+# in-memory состояния (не переживают рестарт — это ок для личного бота)
+PENDING_SAVE: dict = {}   # uid -> {"mid": id фото с кнопкой, "prompt": текст}
+PENDING_EDIT: dict = {}   # uid -> id промта в режиме правки текста
+
+
+def prompts_list() -> list:
+    return STORE.setdefault("prompts", [])
+
+
+def find_prompt(pid: str):
+    for p in prompts_list():
+        if p.get("id") == pid:
+            return p
+    return None
+
+
+def prompt_name(text: str) -> str:
+    return " ".join(text.split())[:30] or "промт"
+
+
+def save_prompt(text: str):
+    """Сохранить промт. Возвращает (entry, existed). entry=None — лимит переполнен."""
+    text = " ".join(text.split())
+    pid = hashlib.md5(text.encode("utf-8")).hexdigest()[:8]
+    for p in prompts_list():
+        if p.get("id") == pid:
+            p["uses"] = p.get("uses", 0) + 1
+            _save_store(STORE)
+            return p, True
+    if len(prompts_list()) >= MAX_PROMPTS:
+        return None, False
+    entry = {
+        "id": pid,
+        "name": prompt_name(text),
+        "text": text,
+        "uses": 0,
+        "created": dt.datetime.now().isoformat(timespec="seconds"),
+    }
+    prompts_list().append(entry)
+    _save_store(STORE)
+    return entry, False
+
+
+def prompts_view_text(page: int = 0) -> str:
+    plist = prompts_list()
+    if not plist:
+        return (
+            "📝 Промты\n\n"
+            "Пока пусто. Сгенерируй картинку и нажми «⭐ Сохранить промт» "
+            "под фото — промт ляжет сюда.\n\n"
+            f"Лимит списка: {MAX_PROMPTS}."
+        )
+    return (
+        f"📝 Промты ({len(plist)}/{MAX_PROMPTS}) — стр. {page + 1}\n\n"
+        "Нажми на промт — покажу текст и действия."
+    )
+
+
+def prompt_detail_text(p: dict) -> str:
+    return (
+        f"⭐ {p['name']}\n\n"
+        f"{p['text']}\n\n"
+        f"Использований: {p.get('uses', 0)} · создан: {p.get('created', '?')[:16]}"
+    )
+
+
+def kb_prompts(page: int = 0) -> InlineKeyboardMarkup:
+    plist = prompts_list()
+    rows = []
+    start = page * PAGE_SIZE
+    for p in plist[start:start + PAGE_SIZE]:
+        rows.append([InlineKeyboardButton(
+            text=f"⭐ {p['name']} ×{p.get('uses', 0)}",
+            callback_data=f"pdetail:{p['id']}",
+        )])
+    total_pages = max(1, (len(plist) + PAGE_SIZE - 1) // PAGE_SIZE)
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="←", callback_data=f"prompts:page:{page - 1}"))
+    if total_pages > 1:
+        nav.append(InlineKeyboardButton(text=f"{page + 1}/{total_pages}", callback_data="noop"))
+    if (page + 1) * PAGE_SIZE < len(plist):
+        nav.append(InlineKeyboardButton(text="→", callback_data=f"prompts:page:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="← Назад", callback_data="menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def kb_prompt_detail(pid: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🎨 Сгенерить", callback_data=f"pgen:{pid}"),
+                InlineKeyboardButton(text="✏️ Изменить", callback_data=f"pedit:{pid}"),
+            ],
+            [InlineKeyboardButton(text="🗑 Удалить", callback_data=f"pdel:{pid}")],
+            [InlineKeyboardButton(text="← К списку промтов", callback_data="prompts")],
+        ]
+    )
 
 
 # ---------------- Бэкап: Яндекс Диск + канал ----------------
@@ -443,8 +560,102 @@ async def generate_image(session: aiohttp.ClientSession, prompt: str, size: str)
     return base64.b64decode(items[0]["b64_json"])
 
 
+async def generate_and_send(
+    message: Message,
+    prompt: str,
+    aspect: str,
+    quality: str,
+    status_message: Message | None = None,
+    from_saved: bool = False,
+    user=None,
+) -> None:
+    """Генерация + отправка фото + бэкап. Общая для промта из чата и из сохранённых."""
+    u = user or message.from_user
+    truncated = False
+    if len(prompt) > MAX_PROMPT:
+        prompt = prompt[:MAX_PROMPT]
+        truncated = True
+
+    size = compute_size(aspect, quality)
+    log.info("Промт от %s (%s@%s): %s", u.id, aspect, quality, prompt[:80])
+    await bot.send_chat_action(message.chat.id, "upload_photo")
+    if status_message is not None:
+        status = status_message
+        try:
+            await status.edit_text(f"Рисую {size}…")
+        except Exception:
+            pass
+    else:
+        status = await message.answer(f"Рисую {size}…")
+
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
+            img = await generate_image(session, prompt, size)
+        bump_stats(True, quality, prompt)
+    except Exception as e:  # noqa: BLE001
+        log.exception("Ошибка генерации")
+        bump_stats(False, quality, prompt)
+        try:
+            await status.edit_text(f"Не вышло: {e}")
+        except Exception:
+            await message.answer(f"Не вышло: {e}")
+        return
+
+    caption = f"промт: {prompt[:200]}"
+    if from_saved:
+        caption = f"🎨 из промтов · {caption}"
+    kb = None if from_saved else InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="⭐ Сохранить промт", callback_data="psave")]]
+    )
+    photo = await message.answer_photo(
+        BufferedInputFile(img, filename="art.jpg"),
+        caption=caption,
+        reply_markup=kb,
+    )
+    try:
+        await status.delete()
+    except Exception:
+        pass
+    if truncated:
+        await message.answer("Промт длиннее 480 символов — обрезал до лимита API.")
+
+    meta = {
+        "ts": dt.datetime.now().isoformat(timespec="seconds"),
+        "user_id": u.id,
+        "username": u.username or "",
+        "prompt": prompt,
+        "model": YANDEX_MODEL,
+        "size": size,
+        "aspect": aspect,
+        "quality": quality,
+    }
+    await backup_art(img, meta)
+
+    if not from_saved:
+        PENDING_SAVE[u.id] = {"mid": photo.message_id, "prompt": prompt}
+
+
 async def on_prompt(message: Message) -> None:
+    uid = message.from_user.id
     text = message.text.strip()
+
+    # Ожидаем новый текст промта после «✏️ Изменить»
+    if uid in PENDING_EDIT:
+        pid = PENDING_EDIT.pop(uid)
+        if text.startswith("/"):
+            await message.answer("Правку отменил. Неизвестная команда — попробуй /menu")
+            return
+        p = find_prompt(pid)
+        if p is None:
+            await message.answer("Промт уже удалён. /prompts — список промтов.")
+            return
+        new_text = text[:MAX_PROMPT]
+        p["text"] = new_text
+        p["name"] = prompt_name(new_text)
+        _save_store(STORE)
+        await message.answer("✅ Промт обновлён.", reply_markup=kb_prompt_detail(pid))
+        return
+
     if text.startswith("/"):
         await message.answer("Неизвестная команда. Попробуй /menu")
         return
@@ -461,45 +672,7 @@ async def on_prompt(message: Message) -> None:
         await message.answer("Пустой промт. Напиши, что нарисовать)")
         return
 
-    truncated = False
-    if len(prompt) > MAX_PROMPT:
-        prompt = prompt[:MAX_PROMPT]
-        truncated = True
-
-    size = compute_size(aspect, s["quality"])
-    log.info("Промт от %s (%s@%s): %s", message.from_user.id, aspect, s["quality"], prompt[:80])
-    await bot.send_chat_action(message.chat.id, "upload_photo")
-    status = await message.answer(f"Рисую {size}…")
-
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
-            img = await generate_image(session, prompt, size)
-        bump_stats(True, s["quality"], prompt)
-    except Exception as e:  # noqa: BLE001
-        log.exception("Ошибка генерации")
-        bump_stats(False, s["quality"], prompt)
-        await status.edit_text(f"Не вышло: {e}")
-        return
-
-    await message.answer_photo(
-        BufferedInputFile(img, filename="art.jpg"),
-        caption=f"промт: {prompt[:200]}",
-    )
-    await status.delete()
-    if truncated:
-        await message.answer("Промт длиннее 480 символов — обрезал до лимита API.")
-
-    meta = {
-        "ts": dt.datetime.now().isoformat(timespec="seconds"),
-        "user_id": message.from_user.id,
-        "username": message.from_user.username or "",
-        "prompt": prompt,
-        "model": YANDEX_MODEL,
-        "size": size,
-        "aspect": aspect,
-        "quality": s["quality"],
-    }
-    await backup_art(img, meta)
+    await generate_and_send(message, prompt, aspect, s["quality"])
 
 
 # ---------------- Проверка моделей ----------------
@@ -567,6 +740,10 @@ async def cmd_stat(message: Message) -> None:
     await message.answer(stats_text())
 
 
+async def cmd_prompts(message: Message) -> None:
+    await message.answer(prompts_view_text(0), reply_markup=kb_prompts(0))
+
+
 async def cmd_help(message: Message) -> None:
     await message.answer(HELP_TEXT)
 
@@ -623,6 +800,82 @@ async def on_callback(query: CallbackQuery) -> None:
             s = get_settings(uid)
             text = f"✅ Качество: {QUALITY_LABELS[key]}.\nАспект: {s['aspect']} → {compute_size(s['aspect'], key)}"
             kb = kb_root()
+    elif data == "prompts" or data.startswith("prompts:page:"):
+        page = 0
+        if data.startswith("prompts:page:"):
+            try:
+                page = max(0, int(data.rsplit(":", 1)[1]))
+            except ValueError:
+                page = 0
+        text = prompts_view_text(page)
+        kb = kb_prompts(page)
+    elif data == "noop":
+        await query.answer()
+        return
+    elif data == "psave":
+        st = PENDING_SAVE.get(uid)
+        if not st or st.get("mid") != query.message.message_id:
+            await query.answer("Кнопка устарела — сохрани под свежей картинкой")
+            return
+        entry, existed = save_prompt(st["prompt"])
+        if entry is None:
+            await query.answer(f"Лимит {MAX_PROMPTS} промтов — список переполнен", show_alert=True)
+            return
+        if existed:
+            await query.answer(f"Уже в промтах — счётчик: ×{entry['uses']}")
+        else:
+            await query.answer(f"Сохранено: {entry['name']}")
+        return
+    elif data.startswith("pdetail:"):
+        pid = data.split(":", 1)[1]
+        p = find_prompt(pid)
+        if p is None:
+            text = "Этот промт уже удалён."
+            kb = kb_prompts(0)
+        else:
+            text = prompt_detail_text(p)
+            kb = kb_prompt_detail(pid)
+    elif data.startswith("pgen:"):
+        pid = data.split(":", 1)[1]
+        p = find_prompt(pid)
+        if p is None:
+            await query.answer("Промт уже удалён")
+            return
+        s = get_settings(uid)
+        p["uses"] = p.get("uses", 0) + 1
+        _save_store(STORE)
+        await query.answer()
+        await generate_and_send(
+            query.message, p["text"], s["aspect"], s["quality"],
+            status_message=query.message, from_saved=True, user=query.from_user,
+        )
+        return
+    elif data.startswith("pedit:"):
+        pid = data.split(":", 1)[1]
+        p = find_prompt(pid)
+        if p is None:
+            await query.answer("Промт уже удалён")
+            return
+        PENDING_EDIT[uid] = pid
+        edit_msg = "✏️ Пришли новый текст промта (до 480 символов). Любая команда — отмена."
+        try:
+            await query.message.edit_text(edit_msg, reply_markup=kb_back())
+        except Exception:
+            await query.message.answer(edit_msg, reply_markup=kb_back())
+        await query.answer()
+        return
+    elif data.startswith("pdel:"):
+        pid = data.split(":", 1)[1]
+        plist = prompts_list()
+        for i, p in enumerate(plist):
+            if p.get("id") == pid:
+                plist.pop(i)
+                _save_store(STORE)
+                PENDING_EDIT.pop(uid, None)
+                break
+        await query.answer("Удалено")
+        text = prompts_view_text(0)
+        kb = kb_prompts(0)
 
     if text is not None:
         try:
@@ -639,6 +892,7 @@ def main() -> None:
     dp.message.register(cmd_start, CommandStart())
     dp.message.register(cmd_menu, Command("menu"))
     dp.message.register(cmd_stat, Command("stat"))
+    dp.message.register(cmd_prompts, Command("prompts"))
     dp.message.register(cmd_help, Command("help"))
     dp.message.register(cmd_models, Command("models"))
     dp.callback_query.register(on_callback, F.data)
