@@ -333,6 +333,12 @@ def stats_text() -> str:
         f"Остаток гранта (оценка): ≈{max(0.0, GRANT_LEFT - st['total'] * PRICE_PER_RUN):.2f} ₽"
         f" ≈ {int(max(0.0, GRANT_LEFT - st['total'] * PRICE_PER_RUN) // PRICE_PER_RUN)} прогонов",
     ]
+    src = st.get("sources") or {}
+    saved = src.get("saved", 0)
+    series = src.get("series", 0)
+    repeats = saved + series
+    if repeats:
+        lines.append(f"Повторных генераций: {repeats} (из промтов: {saved}, серией: {series})")
     if st["recent"]:
         lines += ["", "Последние промты:"]
         for item in st["recent"][-5:][::-1]:
@@ -354,10 +360,14 @@ def budget_text() -> str:
     )
 
 
-def bump_stats(success: bool, quality: str, prompt: str) -> None:
+def bump_stats(success: bool, quality: str, prompt: str, source: str = "fresh") -> None:
+    """source: fresh — свежий промт, saved — из сохранённых, series — серия."""
     st = STORE["stats"]
+    src = st.setdefault("sources", {})
+    src.setdefault(source, 0)
     if success:
         st["total"] += 1
+        src[source] += 1
         today = dt.date.today().isoformat()
         st["by_date"][today] = st["by_date"].get(today, 0) + 1
         st["by_quality"][quality] = st["by_quality"].get(quality, 0) + 1
@@ -637,10 +647,10 @@ async def generate_and_send(
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as session:
             img = await generate_image(session, prompt, size)
-        bump_stats(True, quality, prompt)
+        bump_stats(True, quality, prompt, source="saved" if from_saved else "fresh")
     except Exception as e:  # noqa: BLE001
         log.exception("Ошибка генерации")
-        bump_stats(False, quality, prompt)
+        bump_stats(False, quality, prompt, source="saved" if from_saved else "fresh")
         try:
             await status.edit_text(f"Не вышло: {e}")
         except Exception:
@@ -703,13 +713,13 @@ async def series_run(message: Message, spec: dict, user=None) -> None:
                 img = await generate_image(session, prompt, size)
             except Exception as e:  # noqa: BLE001
                 log.exception("Ошибка серии, прогон %s/%s", i, n)
-                bump_stats(False, quality, prompt)
+                bump_stats(False, quality, prompt, source="series")
                 try:
                     await status.edit_text(f"⚡ Прогон {i}/{n} не вышел: {e}\nСерия остановлена. Готово: {ok}/{n}.")
                 except Exception:
                     await message.answer(f"Прогон {i}/{n} не вышел: {e}. Готово: {ok}/{n}.")
                 return
-            bump_stats(True, quality, prompt)
+            bump_stats(True, quality, prompt, source="series")
             ok += 1
             try:
                 await bot.send_chat_action(message.chat.id, "upload_photo")
