@@ -64,13 +64,19 @@ async def generate_image(session: aiohttp.ClientSession, prompt: str, wr: str, h
     }
 
     async with session.post(ART_URL, json=body, headers=headers) as resp:
-        if resp.status == 401:
-            raise RuntimeError("Yandex отклонил ключ (401) — проверь YANDEX_API_KEY")
-        if resp.status == 403:
-            raise RuntimeError("Нет прав на генерацию (403) — добавь роль ai.imageGeneration.user сервисному аккаунту")
-        if resp.status == 429:
-            raise RuntimeError("Лимит запросов YandexART (429) — подожди минуту")
-        resp.raise_for_status()
+        if resp.status != 200:
+            detail = ""
+            try:
+                detail = (await resp.json()).get("message", "")
+            except Exception:
+                pass
+            hints = {
+                401: "Yandex отклонил ключ (401) — проверь YANDEX_API_KEY",
+                403: "Нет прав на генерацию (403) — роль ai.imageGeneration.user должна быть у сервисного аккаунта на каталоге",
+                429: "Лимит запросов YandexART (429) — подожди минуту",
+            }
+            msg = hints.get(resp.status, f"Ошибка API {resp.status}")
+            raise RuntimeError(f"{msg} | Яндекс сказал: {detail}")
         data = await resp.json()
 
     op_id = data.get("id")
